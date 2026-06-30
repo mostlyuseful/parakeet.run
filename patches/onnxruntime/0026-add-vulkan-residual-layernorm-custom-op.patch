@@ -1,0 +1,199 @@
+--- a/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
++++ b/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
+@@ -2329,6 +2329,22 @@
+                                   propagateElemTypeFromInputToOutput(ctx, 0, 1);
+                                 }));
+ 
++
++ONNX_MS_OPERATOR_SET_SCHEMA(VulkanResidualAddLayerNorm, 1,
++                            OpSchema()
++                                .Input(0, "X", "Residual add output to normalize", "T")
++                                .Input(1, "Scale", "LayerNorm scale tensor", "T")
++                                .Input(2, "Bias", "LayerNorm bias tensor", "T")
++                                .Attr("axis", "Normalized last dimension", AttributeProto::INT, static_cast<int64_t>(-1))
++                                .Attr("epsilon", "Numerical epsilon value", AttributeProto::FLOAT, 1e-5f)
++                                .Output(0, "Y", "LayerNormalization output", "T")
++                                .TypeConstraint("T", {"tensor(float)"}, "Constrain all inputs and output to fp32 tensors.")
++                                .SetDoc("Fused residual Add + LayerNormalization operation for narrow audited Parakeet encoder patterns.")
++                                .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
++                                  propagateElemTypeFromInputToOutput(ctx, 0, 0);
++                                  propagateShapeFromInputToOutput(ctx, 0, 0);
++                                }));
++
+ ONNX_MS_OPERATOR_SET_SCHEMA(FusedMatMulActivation, 1,
+                             OpSchema()
+                                 .Input(0, "A", "N-dimensional matrix A", "T")
+--- a/onnxruntime/core/graph/contrib_ops/ms_opset.h
++++ b/onnxruntime/core/graph/contrib_ops/ms_opset.h
+@@ -71,6 +71,7 @@
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedAdd);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedMul);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedSiluKeepMatMul);
++class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanResidualAddLayerNorm);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu);
+@@ -187,6 +188,7 @@
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedAdd)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedMul)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedSiluKeepMatMul)>());
++    fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanResidualAddLayerNorm)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu)>());
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -91,6 +91,11 @@
+   return IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
+ }
+ 
++bool IsSupportedResidualAddLayerNormNode(const Node& node) {
++  return node.Domain() == kMSDomain && node.OpType() == "VulkanResidualAddLayerNorm" &&
++         IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
++}
++
+ void ProbeVulkanRuntime() {
+   void* vulkan_library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+   ORT_ENFORCE(vulkan_library != nullptr, "VulkanExecutionProvider failed to load libvulkan.so.1: ", dlerror());
+@@ -172,6 +177,11 @@
+   ORT_ENFORCE(found_compute_queue, "VulkanExecutionProvider found no Vulkan device with a compute queue");
+ }
+ #else
++bool IsSupportedResidualAddLayerNormNode(const Node& node) {
++  return node.Domain() == kMSDomain && node.OpType() == "VulkanResidualAddLayerNorm" &&
++         IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
++}
++
+ void ProbeVulkanRuntime() {
+   ORT_THROW("VulkanExecutionProvider skeleton currently supports Linux Vulkan runtime probing only");
+ }
+@@ -216,7 +226,7 @@
+       supported = IsSupportedAdjacentElementwiseNode(graph, node);
+     } else if (UseVulkanAdjacentGlue() && node.OpType() == "Reshape") {
+       supported = IsSupportedAdjacentReshapeNode(graph, node);
+-    } else if (IsSupportedProjectionFusedElementwiseNode(node)) {
++    } else if (IsSupportedProjectionFusedElementwiseNode(node) || IsSupportedResidualAddLayerNormNode(node)) {
+       supported = true;
+     }
+ 
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -360,6 +360,33 @@
+   }
+   return Status::OK();
+ }
++Status ComputeHostResidualAddLayerNorm(const float* x,
++                                      const float* scale,
++                                      const float* bias,
++                                      float* y,
++                                      int64_t rows,
++                                      int64_t hidden,
++                                      float epsilon) {
++  for (int64_t r = 0; r < rows; ++r) {
++    const int64_t base = r * hidden;
++    float mean = 0.0f;
++    for (int64_t c = 0; c < hidden; ++c) {
++      mean += x[base + c];
++    }
++    mean /= static_cast<float>(hidden);
++
++    float variance = 0.0f;
++    for (int64_t c = 0; c < hidden; ++c) {
++      const float diff = x[base + c] - mean;
++      variance += diff * diff;
++    }
++    const float inv_std = 1.0f / std::sqrt(variance / static_cast<float>(hidden) + epsilon);
++    for (int64_t c = 0; c < hidden; ++c) {
++      y[base + c] = (x[base + c] - mean) * inv_std * scale[c] + bias[c];
++    }
++  }
++  return Status::OK();
++}
+ 
+ const char* FusedElementwiseOpName(vulkan::VulkanElementwiseOp op) {
+   if (op == vulkan::VulkanElementwiseOp::Add) {
+@@ -683,6 +710,60 @@
+   onnxruntime::MatMul<float> cpu_matmul_;
+ };
+ 
++class VulkanResidualAddLayerNorm final : public OpKernel {
++ public:
++  explicit VulkanResidualAddLayerNorm(const OpKernelInfo& info) : OpKernel(info) {
++    axis_ = info.GetAttrOrDefault<int64_t>("axis", -1);
++    epsilon_ = info.GetAttrOrDefault<float>("epsilon", 1e-5f);
++  }
++
++  Status Compute(OpKernelContext* ctx) const override {
++    const auto* x = ctx->Input<Tensor>(0);
++    const auto* scale = ctx->Input<Tensor>(1);
++    const auto* bias = ctx->Input<Tensor>(2);
++    ORT_RETURN_IF_NOT(x != nullptr && scale != nullptr && bias != nullptr,
++                      "VulkanResidualAddLayerNorm requires x, scale, and bias input tensors");
++    ORT_RETURN_IF_NOT(axis_ == -1, "VulkanResidualAddLayerNorm only supports axis = -1");
++    ORT_RETURN_IF_NOT(x->Shape().NumDimensions() >= 1, "VulkanResidualAddLayerNorm requires rank >= 1 input");
++
++    const auto& input_shape = x->Shape();
++    const int64_t hidden = input_shape[input_shape.NumDimensions() - 1];
++    ORT_RETURN_IF_NOT(hidden > 0, "VulkanResidualAddLayerNorm requires positive last dimension");
++    ORT_RETURN_IF_NOT(x->Shape().Size() % hidden == 0,
++                      "VulkanResidualAddLayerNorm expects integral last-axis reduction");
++    const int64_t rows = x->Shape().Size() / hidden;
++    ORT_RETURN_IF_NOT(scale->Shape().Size() == hidden,
++                      "VulkanResidualAddLayerNorm scale length must match hidden dimension");
++    ORT_RETURN_IF_NOT(bias->Shape().Size() == hidden,
++                      "VulkanResidualAddLayerNorm bias length must match hidden dimension");
++    ORT_RETURN_IF_NOT(scale->Shape().NumDimensions() == 1 && bias->Shape().NumDimensions() == 1,
++                      "VulkanResidualAddLayerNorm requires rank-1 scale/bias");
++
++    Tensor* y = ctx->Output(0, TensorShape(input_shape));
++    if (y->Shape().Size() == 0) {
++      return Status::OK();
++    }
++
++    const auto& output_defs = Node().OutputDefs();
++    const std::string* output_name = TensorArgName(output_defs, 0);
++    const std::string empty_name;
++    const std::string output_tensor_name = output_name != nullptr ? *output_name : empty_name;
++
++    ORT_RETURN_IF_ERROR(
++        ComputeHostResidualAddLayerNorm(x->Data<float>(), scale->Data<float>(), bias->Data<float>(), y->MutableData<float>(),
++                                       rows, hidden, epsilon_));
++    ClearVulkanMatMulResidency(output_tensor_name);
++    AppendVulkanResidencyTrace(
++        "VulkanResidualAddLayerNorm", x->Data<float>(), scale->Data<float>(), y->MutableData<float>(),
++        x->Shape().Size(), scale->Shape().Size(), y->Shape().Size(), true, false);
++    return Status::OK();
++  }
++
++ private:
++  int64_t axis_ = -1;
++  float epsilon_ = 1e-5f;
++};
++
+ class VulkanReshape final : public OpKernel {
+  public:
+   explicit VulkanReshape(const OpKernelInfo& info) : OpKernel(info),
+@@ -790,6 +871,14 @@
+     KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
+     VulkanProjectionFusedSiluKeepMatMul);
+ 
++ONNX_OPERATOR_KERNEL_EX(
++    VulkanResidualAddLayerNorm,
++    kMSDomain,
++    1,
++    kVulkanExecutionProvider,
++    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
++    VulkanResidualAddLayerNorm);
++
+ namespace vulkan {
+ 
+ std::shared_ptr<KernelRegistry> GetVulkanKernelRegistry() {
+@@ -807,6 +896,8 @@
+                                                             VulkanProjectionFusedMul)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
+                                                             VulkanProjectionFusedSiluKeepMatMul)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
++                                                            VulkanResidualAddLayerNorm)>,
+   };
+ 
+   for (auto& function_table_entry : function_table) {

@@ -1,0 +1,289 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+@@ -4,8 +4,12 @@
+ #include "core/providers/vulkan/vulkan_matmul_runtime.h"
+ 
+ #include <array>
++#include <chrono>
++#include <cstdlib>
+ #include <cstring>
++#include <fstream>
+ #include <limits>
++#include <mutex>
+ 
+ #include "core/common/common.h"
+ 
+@@ -179,6 +183,62 @@
+   return (value + divisor - 1) / divisor;
+ }
+ 
++using PhaseClock = std::chrono::steady_clock;
++using PhaseTimePoint = PhaseClock::time_point;
++
++int64_t PhaseMicros(PhaseTimePoint start, PhaseTimePoint end) {
++  return std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
++}
++
++const char* VulkanPhaseTimingPath() {
++  const char* path = std::getenv("PARAKEET_VULKAN_PHASE_TIMING");
++  if (path == nullptr || path[0] == '\0') {
++    return nullptr;
++  }
++  return path;
++}
++
++std::mutex& VulkanPhaseTimingMutex() {
++  static std::mutex mutex;
++  return mutex;
++}
++
++void AppendVulkanPhaseTiming(const char* op,
++                             uint32_t elements,
++                             VkDeviceSize input_bytes,
++                             VkDeviceSize output_bytes,
++                             int64_t buffer_us,
++                             int64_t upload_us,
++                             int64_t setup_us,
++                             int64_t submit_wait_us,
++                             int64_t download_us,
++                             int64_t total_us,
++                             bool rhs_upload_skipped) {
++  const char* path = VulkanPhaseTimingPath();
++  if (path == nullptr) {
++    return;
++  }
++
++  std::lock_guard<std::mutex> lock(VulkanPhaseTimingMutex());
++  std::ofstream out(path, std::ios::app);
++  if (!out) {
++    return;
++  }
++  out << "{\"op\":\"" << op << "\""
++      << ",\"provider\":\"VulkanExecutionProvider\""
++      << ",\"elements\":" << elements
++      << ",\"input_bytes\":" << static_cast<unsigned long long>(input_bytes)
++      << ",\"output_bytes\":" << static_cast<unsigned long long>(output_bytes)
++      << ",\"buffer_us\":" << buffer_us
++      << ",\"upload_us\":" << upload_us
++      << ",\"setup_us\":" << setup_us
++      << ",\"submit_wait_us\":" << submit_wait_us
++      << ",\"download_us\":" << download_us
++      << ",\"total_us\":" << total_us
++      << ",\"rhs_upload_skipped\":" << (rhs_upload_skipped ? "true" : "false")
++      << "}\n";
++}
++
+ Status FindHostVisibleMemoryType(const VkPhysicalDeviceMemoryProperties& memory_properties,
+                                  uint32_t type_bits,
+                                  uint32_t& memory_type_index) {
+@@ -536,20 +596,30 @@
+   const VkDeviceSize b_size = static_cast<VkDeviceSize>(shape.k) * shape.n * sizeof(float);
+   const VkDeviceSize y_size = static_cast<VkDeviceSize>(shape.batches) * shape.m * shape.n * sizeof(float);
+ 
++  const auto total_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_, a_memory_, a_capacity_));
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_, b_memory_, b_capacity_));
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_, y_memory_, y_capacity_));
++  const auto buffer_done = PhaseClock::now();
++
+   ORT_RETURN_IF_ERROR(CopyToBuffer(device_, a, a_size, a_memory_));
++  bool rhs_upload_skipped = true;
+   if (cached_b_ptr_ != b || cached_b_size_ != b_size) {
+     ORT_RETURN_IF_ERROR(CopyToBuffer(device_, b, b_size, b_memory_));
+     cached_b_ptr_ = b;
+     cached_b_size_ = b_size;
+-  }
++    rhs_upload_skipped = false;
++  }
++  const auto upload_done = PhaseClock::now();
++
+   ORT_RETURN_IF_ERROR(EnsureDescriptorSet());
+   ORT_RETURN_IF_ERROR(EnsureCommandResources());
+   ORT_RETURN_IF_VK_ERROR(vkResetCommandBuffer(command_buffer_, 0), "Vulkan MatMul failed to reset command buffer");
+   ORT_RETURN_IF_VK_ERROR(vkResetFences(device_, 1, &fence_), "Vulkan MatMul failed to reset fence");
+ 
++  PhaseTimePoint setup_done{};
++  PhaseTimePoint submit_wait_done{};
++  PhaseTimePoint download_done{};
+   Status status = [&]() -> Status {
+     std::array<VkDescriptorBufferInfo, 3> buffer_infos{{
+         {a_buffer_, 0, a_size},
+@@ -594,6 +664,7 @@
+                          0, 0, nullptr, 1, &barrier, 0, nullptr);
+ 
+     ORT_RETURN_IF_VK_ERROR(vkEndCommandBuffer(command_buffer_), "Vulkan MatMul failed to end command buffer");
++    setup_done = PhaseClock::now();
+ 
+     VkSubmitInfo submit_info{};
+     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+@@ -603,10 +674,26 @@
+                            "Vulkan MatMul failed to submit command buffer");
+     ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence_, VK_TRUE, std::numeric_limits<uint64_t>::max()),
+                            "Vulkan MatMul failed while waiting for compute completion");
+-
+-    return CopyFromBuffer(device_, y_memory_, y_size, y);
++    submit_wait_done = PhaseClock::now();
++
++    ORT_RETURN_IF_ERROR(CopyFromBuffer(device_, y_memory_, y_size, y));
++    download_done = PhaseClock::now();
++    return Status::OK();
+   }();
+ 
++  if (status.IsOK()) {
++    AppendVulkanPhaseTiming("MatMul",
++                            shape.batches * shape.m * shape.n,
++                            a_size + (rhs_upload_skipped ? 0 : b_size),
++                            y_size,
++                            PhaseMicros(total_start, buffer_done),
++                            PhaseMicros(buffer_done, upload_done),
++                            PhaseMicros(upload_done, setup_done),
++                            PhaseMicros(setup_done, submit_wait_done),
++                            PhaseMicros(submit_wait_done, download_done),
++                            PhaseMicros(total_start, download_done),
++                            rhs_upload_skipped);
++  }
+   return status;
+ }
+ 
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+@@ -4,8 +4,12 @@
+ #include "core/providers/vulkan/vulkan_elementwise_runtime.h"
+ 
+ #include <array>
++#include <chrono>
++#include <cstdlib>
+ #include <cstring>
++#include <fstream>
+ #include <limits>
++#include <mutex>
+ 
+ #include "core/common/common.h"
+ 
+@@ -174,6 +178,62 @@
+   return (value + divisor - 1) / divisor;
+ }
+ 
++using PhaseClock = std::chrono::steady_clock;
++using PhaseTimePoint = PhaseClock::time_point;
++
++int64_t PhaseMicros(PhaseTimePoint start, PhaseTimePoint end) {
++  return std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
++}
++
++const char* VulkanPhaseTimingPath() {
++  const char* path = std::getenv("PARAKEET_VULKAN_PHASE_TIMING");
++  if (path == nullptr || path[0] == '\0') {
++    return nullptr;
++  }
++  return path;
++}
++
++std::mutex& VulkanPhaseTimingMutex() {
++  static std::mutex mutex;
++  return mutex;
++}
++
++void AppendVulkanPhaseTiming(const char* op,
++                             uint32_t elements,
++                             VkDeviceSize input_bytes,
++                             VkDeviceSize output_bytes,
++                             int64_t buffer_us,
++                             int64_t upload_us,
++                             int64_t setup_us,
++                             int64_t submit_wait_us,
++                             int64_t download_us,
++                             int64_t total_us,
++                             bool rhs_upload_skipped) {
++  const char* path = VulkanPhaseTimingPath();
++  if (path == nullptr) {
++    return;
++  }
++
++  std::lock_guard<std::mutex> lock(VulkanPhaseTimingMutex());
++  std::ofstream out(path, std::ios::app);
++  if (!out) {
++    return;
++  }
++  out << "{\"op\":\"" << op << "\""
++      << ",\"provider\":\"VulkanExecutionProvider\""
++      << ",\"elements\":" << elements
++      << ",\"input_bytes\":" << static_cast<unsigned long long>(input_bytes)
++      << ",\"output_bytes\":" << static_cast<unsigned long long>(output_bytes)
++      << ",\"buffer_us\":" << buffer_us
++      << ",\"upload_us\":" << upload_us
++      << ",\"setup_us\":" << setup_us
++      << ",\"submit_wait_us\":" << submit_wait_us
++      << ",\"download_us\":" << download_us
++      << ",\"total_us\":" << total_us
++      << ",\"rhs_upload_skipped\":" << (rhs_upload_skipped ? "true" : "false")
++      << "}\n";
++}
++
+ Status FindHostVisibleMemoryType(const VkPhysicalDeviceMemoryProperties& memory_properties,
+                                  uint32_t type_bits,
+                                  uint32_t& memory_type_index) {
+@@ -538,16 +598,24 @@
+   const VkDeviceSize b_size = static_cast<VkDeviceSize>(shape.b_size) * sizeof(float);
+   const VkDeviceSize y_size = static_cast<VkDeviceSize>(shape.element_count) * sizeof(float);
+ 
++  const auto total_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_, a_memory_, a_capacity_));
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_, b_memory_, b_capacity_));
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_, y_memory_, y_capacity_));
++  const auto buffer_done = PhaseClock::now();
++
+   ORT_RETURN_IF_ERROR(CopyToBuffer(device_, a, a_size, a_memory_));
+   ORT_RETURN_IF_ERROR(CopyToBuffer(device_, b, b_size, b_memory_));
++  const auto upload_done = PhaseClock::now();
++
+   ORT_RETURN_IF_ERROR(EnsureDescriptorSet());
+   ORT_RETURN_IF_ERROR(EnsureCommandResources());
+   ORT_RETURN_IF_VK_ERROR(vkResetCommandBuffer(command_buffer_, 0), "Vulkan elementwise failed to reset command buffer");
+   ORT_RETURN_IF_VK_ERROR(vkResetFences(device_, 1, &fence_), "Vulkan elementwise failed to reset fence");
+ 
++  PhaseTimePoint setup_done{};
++  PhaseTimePoint submit_wait_done{};
++  PhaseTimePoint download_done{};
+   Status status = [&]() -> Status {
+     std::array<VkDescriptorBufferInfo, 3> buffer_infos{{
+         {a_buffer_, 0, a_size},
+@@ -593,6 +661,7 @@
+                          0, 0, nullptr, 1, &barrier, 0, nullptr);
+ 
+     ORT_RETURN_IF_VK_ERROR(vkEndCommandBuffer(command_buffer_), "Vulkan elementwise failed to end command buffer");
++    setup_done = PhaseClock::now();
+ 
+     VkSubmitInfo submit_info{};
+     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+@@ -602,10 +671,26 @@
+                            "Vulkan elementwise failed to submit command buffer");
+     ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence_, VK_TRUE, std::numeric_limits<uint64_t>::max()),
+                            "Vulkan elementwise failed while waiting for compute completion");
+-
+-    return CopyFromBuffer(device_, y_memory_, y_size, y);
++    submit_wait_done = PhaseClock::now();
++
++    ORT_RETURN_IF_ERROR(CopyFromBuffer(device_, y_memory_, y_size, y));
++    download_done = PhaseClock::now();
++    return Status::OK();
+   }();
+ 
++  if (status.IsOK()) {
++    AppendVulkanPhaseTiming(op == VulkanElementwiseOp::Add ? "Add" : "Mul",
++                            shape.element_count,
++                            a_size + b_size,
++                            y_size,
++                            PhaseMicros(total_start, buffer_done),
++                            PhaseMicros(buffer_done, upload_done),
++                            PhaseMicros(upload_done, setup_done),
++                            PhaseMicros(setup_done, submit_wait_done),
++                            PhaseMicros(submit_wait_done, download_done),
++                            PhaseMicros(total_start, download_done),
++                            false);
++  }
+   return status;
+ }
+ 

@@ -1,0 +1,65 @@
+{
+  "audio_id": "librispeech_dummy_1272-128104-0000",
+  "audio_path": "tests/fixtures/librispeech_dummy_1272-128104-0000.wav",
+  "audio_sha256": "799f78ed4beb4de7ceae3a809262d4ce242394342ccd1d58cef7d49dbc2def46",
+  "chunk_schedule": [
+    {
+      "end_byte": 65536,
+      "final": false,
+      "index": 0,
+      "size_bytes": 65536,
+      "start_byte": 0
+    },
+    {
+      "end_byte": 131072,
+      "final": false,
+      "index": 1,
+      "size_bytes": 65536,
+      "start_byte": 65536
+    },
+    {
+      "end_byte": 187404,
+      "final": true,
+      "index": 2,
+      "size_bytes": 56332,
+      "start_byte": 131072
+    }
+  ],
+  "eob_events": [],
+  "eou_events": [],
+  "events": [
+    {
+      "data": {
+        "final": false,
+        "note": "stateful partial decoding is unavailable; emitting a coarse final-text delta",
+        "partial": false,
+        "text": "mister Quilter is the apostle of the middle classes, and we are glad to welcome his gospel."
+      },
+      "event": "transcript.delta"
+    },
+    {
+      "data": {
+        "final": true,
+        "text": "mister Quilter is the apostle of the middle classes, and we are glad to welcome his gospel."
+      },
+      "event": "transcript.completed"
+    }
+  ],
+  "final_text": "mister Quilter is the apostle of the middle classes, and we are glad to welcome his gospel.",
+  "generated_at_utc": "2026-06-01T00:00:00Z",
+  "limitations": [
+    "Current parakeet-run streaming endpoint materializes the request body and transcribes after EOF.",
+    "Current onnx-asr integration does not expose stateful partial token IDs or per-chunk tensors.",
+    "EOU/EOB event baselines are empty for the current Parakeet ONNX path.",
+    "Bootstrap artifact is not a NeMo cache-aware streaming tensor/token trace."
+  ],
+  "model_id": "nvidia/parakeet-tdt-0.6b-v3",
+  "nemo_version": null,
+  "normalized_final_text": "mister quilter is the apostle of the middle classes and we are glad to welcome his gospel",
+  "schema_version": 1,
+  "source": {
+    "kind": "manual-coarse-streaming",
+    "note": "Bootstrap coarse streaming artifact derived from committed transcript baseline; refresh with NeMo cache-aware streaming when available."
+  },
+  "token_ids": null
+}

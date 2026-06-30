@@ -1,0 +1,157 @@
+--- a/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
++++ b/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
+@@ -2316,6 +2316,19 @@
+                                   FusedMatMulShapeInference(ctx);
+                                 }));
+ 
++ONNX_MS_OPERATOR_SET_SCHEMA(VulkanProjectionFusedSiluKeepMatMul, 1,
++                            OpSchema()
++                                .Input(0, "A", "N-dimensional fp32 projection input", "T")
++                                .Input(1, "B", "2-D fp32 projection weight", "T")
++                                .Output(0, "MatMulY", "Original projection MatMul output", "T")
++                                .Output(1, "SiluY", "Fused projection SiLU output: MatMulY * Sigmoid(MatMulY)", "T")
++                                .TypeConstraint("T", {"tensor(float)"}, "Constrain inputs and outputs to fp32 tensors.")
++                                .SetDoc(VulkanProjectionFusedElementwise_doc)
++                                .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
++                                  FusedMatMulShapeInference(ctx);
++                                  propagateElemTypeFromInputToOutput(ctx, 0, 1);
++                                }));
++
+ ONNX_MS_OPERATOR_SET_SCHEMA(FusedMatMulActivation, 1,
+                             OpSchema()
+                                 .Input(0, "A", "N-dimensional matrix A", "T")
+--- a/onnxruntime/core/graph/contrib_ops/ms_opset.h
++++ b/onnxruntime/core/graph/contrib_ops/ms_opset.h
+@@ -70,6 +70,7 @@
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, FusedMatMulActivation);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedAdd);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedMul);
++class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedSiluKeepMatMul);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu);
+@@ -185,6 +186,7 @@
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, FusedMatMulActivation)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedAdd)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedMul)>());
++    fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedSiluKeepMatMul)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu)>());
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -79,8 +79,13 @@
+ }
+ 
+ bool IsSupportedProjectionFusedElementwiseNode(const Node& node) {
+-  if ((node.OpType() != "VulkanProjectionFusedAdd" && node.OpType() != "VulkanProjectionFusedMul") ||
+-      node.Domain() != kMSDomain) {
++  if (node.Domain() != kMSDomain) {
++    return false;
++  }
++  if (node.OpType() == "VulkanProjectionFusedSiluKeepMatMul") {
++    return IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1);
++  }
++  if (node.OpType() != "VulkanProjectionFusedAdd" && node.OpType() != "VulkanProjectionFusedMul") {
+     return false;
+   }
+   return IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -4,6 +4,7 @@
+ #include "core/providers/vulkan/vulkan_kernel_registry.h"
+ 
+ #include <chrono>
++#include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+@@ -20,6 +21,7 @@
+ #include "core/framework/op_kernel.h"
+ #include "core/framework/tensor.h"
+ #include "core/graph/constants.h"
++#include "core/mlas/inc/mlas.h"
+ #include "core/providers/cpu/math/matmul.h"
+ #include "core/providers/vulkan/vulkan_elementwise_runtime.h"
+ #include "core/providers/vulkan/vulkan_matmul_runtime.h"
+@@ -631,6 +633,56 @@
+       : VulkanProjectionFusedElementwise(info, vulkan::VulkanElementwiseOp::Mul) {}
+ };
+ 
++class VulkanProjectionFusedSiluKeepMatMul final : public OpKernel {
++ public:
++  explicit VulkanProjectionFusedSiluKeepMatMul(const OpKernelInfo& info) : OpKernel(info), cpu_matmul_(info) {}
++
++  Status PrePack(const Tensor& tensor,
++                 int input_idx,
++                 AllocatorPtr alloc,
++                 bool& is_packed,
++                 PrePackedWeights* prepacked_weights) override {
++    ORT_UNUSED_PARAMETER(prepacked_weights);
++    ORT_RETURN_IF_ERROR(cpu_matmul_.PrePack(tensor, input_idx, alloc, is_packed, nullptr));
++    is_packed = false;
++    return Status::OK();
++  }
++
++  Status Compute(OpKernelContext* ctx) const override {
++    const auto* a = ctx->Input<Tensor>(0);
++    const auto* b = ctx->Input<Tensor>(1);
++    ORT_RETURN_IF_NOT(a != nullptr && b != nullptr,
++                      "VulkanProjectionFusedSiluKeepMatMul requires A and B input tensors");
++
++    auto matmul_shape = vulkan::TryCreateSupportedMatMulShape(a->Shape(), b->Shape());
++    ORT_RETURN_IF_NOT(matmul_shape.has_value(),
++                      "VulkanProjectionFusedSiluKeepMatMul only supports concrete fp32 projection A[M,K] x B[K,N] "
++                      "or A[B,M,K] x B[K,N] shapes");
++
++    Tensor* matmul_y = ctx->Output(0, TensorShape(matmul_shape->output_dims));
++    Tensor* silu_y = ctx->Output(1, TensorShape(matmul_shape->output_dims));
++    if (matmul_y->Shape().Size() == 0) {
++      return Status::OK();
++    }
++
++    ORT_RETURN_IF_ERROR(cpu_matmul_.Compute(ctx));
++
++    float* matmul_y_data = matmul_y->MutableData<float>();
++    float* silu_y_data = silu_y->MutableData<float>();
++    const size_t element_count = static_cast<size_t>(matmul_y->Shape().Size());
++    MlasComputeLogistic(matmul_y_data, silu_y_data, element_count);
++    for (size_t i = 0; i < element_count; ++i) {
++      silu_y_data[i] *= matmul_y_data[i];
++    }
++    AppendVulkanResidencyTrace("VulkanProjectionFusedSiluKeepMatMul", a->Data<float>(), nullptr, silu_y_data,
++                               a->Shape().Size(), 0, silu_y->Shape().Size(), true, false);
++    return Status::OK();
++  }
++
++ private:
++  onnxruntime::MatMul<float> cpu_matmul_;
++};
++
+ class VulkanReshape final : public OpKernel {
+  public:
+   explicit VulkanReshape(const OpKernelInfo& info) : OpKernel(info),
+@@ -730,6 +782,14 @@
+     KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
+     VulkanProjectionFusedMul);
+ 
++ONNX_OPERATOR_KERNEL_EX(
++    VulkanProjectionFusedSiluKeepMatMul,
++    kMSDomain,
++    1,
++    kVulkanExecutionProvider,
++    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
++    VulkanProjectionFusedSiluKeepMatMul);
++
+ namespace vulkan {
+ 
+ std::shared_ptr<KernelRegistry> GetVulkanKernelRegistry() {
+@@ -745,6 +805,8 @@
+                                                             VulkanProjectionFusedAdd)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
+                                                             VulkanProjectionFusedMul)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
++                                                            VulkanProjectionFusedSiluKeepMatMul)>,
+   };
+ 
+   for (auto& function_table_entry : function_table) {

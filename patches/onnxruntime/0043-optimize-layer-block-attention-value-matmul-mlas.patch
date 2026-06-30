@@ -1,0 +1,46 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index 7e5ebc2..afc87b6 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -781,21 +781,19 @@ Status ComputeHostAttentionValueMatMulBHTD(const float* lhs,
+                                            int64_t batch,
+                                            int64_t heads,
+                                            int64_t time,
+-                                           int64_t head_dim) {
++                                           int64_t head_dim,
++                                           concurrency::ThreadPool* thread_pool) {
+   for (int64_t b = 0; b < batch; ++b) {
+     for (int64_t h = 0; h < heads; ++h) {
+-      for (int64_t row = 0; row < time; ++row) {
+-        for (int64_t col = 0; col < head_dim; ++col) {
+-          float sum = 0.0f;
+-          for (int64_t kk = 0; kk < time; ++kk) {
+-            const auto lhs_index = ((((b * heads) + h) * time) + row) * time + kk;
+-            const auto rhs_index = ((((b * heads) + h) * time) + kk) * head_dim + col;
+-            sum += lhs[lhs_index] * projection_bhtd[rhs_index];
+-          }
+-          const auto y_index = ((((b * heads) + h) * time) + row) * head_dim + col;
+-          y[y_index] = sum;
+-        }
+-      }
++      math::MatMul<float>(
++          static_cast<size_t>(time),
++          static_cast<size_t>(head_dim),
++          static_cast<size_t>(time),
++          lhs + static_cast<size_t>(((b * heads) + h) * time * time),
++          projection_bhtd + static_cast<size_t>(((b * heads) + h) * time * head_dim),
++          y + static_cast<size_t>(((b * heads) + h) * time * head_dim),
++          thread_pool,
++          nullptr);
+     }
+   }
+   return Status::OK();
+@@ -1134,7 +1132,7 @@ Status ComputeHostEncoderAttentionBlockCore(const float* x,
+   TransposeBTHDToBHTD(v_mm.data(), v_transposed.data(), batch, sequence_length, num_heads, head_size);
+   ORT_RETURN_IF_ERROR(
+       ComputeHostAttentionValueMatMulBHTD(masked_probs.data(), v_transposed.data(), attn_value.data(), batch,
+-                                          num_heads, sequence_length, head_size));
++                                          num_heads, sequence_length, head_size, thread_pool));
+   AppendOptionalVulkanHostPhaseTiming(
+       phase_names != nullptr ? phase_names->value : nullptr,
+       hidden_elements,

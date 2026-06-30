@@ -1,0 +1,32 @@
+#version 450
+
+// Batched 2D buffer transpose: input [batches, rows, cols] → output [batches, cols, rows]
+// Each thread transposes one element.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint rows;
+  uint cols;
+  uint batches;
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer {
+  float input_data[];
+};
+
+layout(set = 0, binding = 1, std430) buffer OutputBuffer {
+  float output_data[];
+};
+
+void main() {
+  uint r = gl_GlobalInvocationID.x;
+  uint c = gl_GlobalInvocationID.y;
+  uint batch = gl_GlobalInvocationID.z;
+  if (batch >= params.batches || r >= params.rows || c >= params.cols) return;
+
+  uint input_batch_offset = batch * params.rows * params.cols;
+  uint output_batch_offset = batch * params.rows * params.cols;
+  float val = input_data[input_batch_offset + r * params.cols + c];
+  output_data[output_batch_offset + c * params.rows + r] = val;
+}

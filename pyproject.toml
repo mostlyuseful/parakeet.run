@@ -1,0 +1,94 @@
+[project]
+name = "parakeet-run"
+version = "0.1.0"
+description = "Local ONNX transcription CLI/server for Parakeet models"
+readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Maurice-Pascal Sonnemann", email = "mpsonnemann@gmail.com" }
+]
+requires-python = ">=3.12"
+keywords = ["asr", "onnx", "parakeet", "speech-recognition", "transcription"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+dependencies = [
+    "numpy>=2.0.0",
+    "onnx-asr>=0.11.0",
+    "onnxruntime>=1.26.0",
+    "typer>=0.25.1",
+]
+
+[project.optional-dependencies]
+server = [
+    "fastapi>=0.136.1",
+    "python-multipart>=0.0.29",
+    "uvicorn[standard]>=0.47.0",
+    "websockets>=16.0",
+]
+nemotron = [
+    "PyYAML>=6.0.0",
+    "omegaconf>=2.3.0",
+    "torch>=2.0.0",
+]
+vulkan = [
+    "vulkan>=1.3.275.1",
+]
+all = [
+    "fastapi>=0.136.1",
+    "python-multipart>=0.0.29",
+    "PyYAML>=6.0.0",
+    "omegaconf>=2.3.0",
+    "torch>=2.0.0",
+    "uvicorn[standard]>=0.47.0",
+    "vulkan>=1.3.275.1",
+    "websockets>=16.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/mostlyuseful/parakeet-run"
+Repository = "https://github.com/mostlyuseful/parakeet-run"
+Issues = "https://github.com/mostlyuseful/parakeet-run/issues"
+
+[project.scripts]
+parakeet-batch = "parakeet_run.cli_batch:app"
+parakeet-server = "parakeet_run._server_entry:app"
+parakeet-live-benchmark = "parakeet_run.cli_live_benchmark:app"
+parakeet-live-compare-presets = "parakeet_run.cli_live_compare_presets:app"
+
+[tool.uv]
+exclude-newer = "2 weeks"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live_performance: hardware-backed live dictation latency/RTF gates",
+]
+
+[tool.ruff]
+line-length = 120
+exclude = ["external", "third_party"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20
+
+[build-system]
+requires = ["uv_build>=0.11.16,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "onnx>=1.21.0",
+    "pytest>=9.0.3",
+]

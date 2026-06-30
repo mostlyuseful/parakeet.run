@@ -1,0 +1,123 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index afc87b6..faa9e98 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -1297,26 +1297,36 @@ void ComputeHostDepthwiseConv1d(const float* input,
+                                 int64_t batch,
+                                 int64_t sequence_length,
+                                 int64_t channels,
+-                                int64_t kernel_size) {
++                                int64_t kernel_size,
++                                concurrency::ThreadPool* thread_pool) {
+   const int64_t pad = kernel_size / 2;
+-  for (int64_t b = 0; b < batch; ++b) {
+-    for (int64_t t = 0; t < sequence_length; ++t) {
+-      for (int64_t c = 0; c < channels; ++c) {
+-        float sum = bias[c];
+-        for (int64_t k = 0; k < kernel_size; ++k) {
+-          const int64_t source_t = t + k - pad;
+-          if (source_t < 0 || source_t >= sequence_length) {
+-            continue;
++  const std::ptrdiff_t total_rows = static_cast<std::ptrdiff_t>(batch * sequence_length);
++  concurrency::ThreadPool::TryParallelFor(
++      thread_pool,
++      total_rows,
++      {static_cast<double>(channels * (kernel_size * 2 + 1) * sizeof(float)),
++       static_cast<double>(channels * sizeof(float)),
++       static_cast<double>(channels * kernel_size * 2)},
++      [&](std::ptrdiff_t first, std::ptrdiff_t last) {
++        for (std::ptrdiff_t row = first; row < last; ++row) {
++          const int64_t b = static_cast<int64_t>(row) / sequence_length;
++          const int64_t t = static_cast<int64_t>(row) % sequence_length;
++          for (int64_t c = 0; c < channels; ++c) {
++            float sum = bias[c];
++            for (int64_t k = 0; k < kernel_size; ++k) {
++              const int64_t source_t = t + k - pad;
++              if (source_t < 0 || source_t >= sequence_length) {
++                continue;
++              }
++              const size_t input_index = static_cast<size_t>(((b * sequence_length) + source_t) * channels + c);
++              const size_t weight_index = static_cast<size_t>(c * kernel_size + k);
++              sum += input[input_index] * weight[weight_index];
++            }
++            const size_t output_index = static_cast<size_t>(((b * sequence_length) + t) * channels + c);
++            output[output_index] = sum;
+           }
+-          const size_t input_index = static_cast<size_t>(((b * sequence_length) + source_t) * channels + c);
+-          const size_t weight_index = static_cast<size_t>(c * kernel_size + k);
+-          sum += input[input_index] * weight[weight_index];
+         }
+-        const size_t output_index = static_cast<size_t>(((b * sequence_length) + t) * channels + c);
+-        output[output_index] = sum;
+-      }
+-    }
+-  }
++      });
+ }
+ 
+ Status ComputeHostConvModuleBlock(const float* norm_conv,
+@@ -1347,18 +1357,24 @@ Status ComputeHostConvModuleBlock(const float* norm_conv,
+ 
+   std::vector<float> masked_glu(static_cast<size_t>(hidden_elements));
+   const auto glu_mask_start = PhaseClock::now();
+-  for (int64_t b = 0; b < batch; ++b) {
+-    for (int64_t t = 0; t < sequence_length; ++t) {
+-      const bool masked = conv_mask[static_cast<size_t>(b * sequence_length + t)];
+-      for (int64_t c = 0; c < hidden_size; ++c) {
+-        const size_t a_index = static_cast<size_t>(((b * sequence_length) + t) * pw1_channels + c);
+-        const size_t b_index = static_cast<size_t>(((b * sequence_length) + t) * pw1_channels + hidden_size + c);
+-        const size_t output_index = static_cast<size_t>(((b * sequence_length) + t) * hidden_size + c);
+-        const float glu = pointwise1[a_index] * ComputeHostSigmoid(pointwise1[b_index]);
+-        masked_glu[output_index] = masked ? 0.0f : glu;
+-      }
+-    }
+-  }
++  concurrency::ThreadPool::TryParallelFor(
++      thread_pool,
++      static_cast<std::ptrdiff_t>(rows),
++      {static_cast<double>(pw1_channels * sizeof(float)),
++       static_cast<double>(hidden_size * sizeof(float)),
++       static_cast<double>(hidden_size * 8)},
++      [&](std::ptrdiff_t first, std::ptrdiff_t last) {
++        for (std::ptrdiff_t row = first; row < last; ++row) {
++          const bool masked = conv_mask[static_cast<size_t>(row)];
++          for (int64_t c = 0; c < hidden_size; ++c) {
++            const size_t a_index = static_cast<size_t>(row) * pw1_channels + static_cast<size_t>(c);
++            const size_t b_index = static_cast<size_t>(row) * pw1_channels + static_cast<size_t>(hidden_size + c);
++            const size_t output_index = static_cast<size_t>(row) * hidden_size + static_cast<size_t>(c);
++            const float glu = pointwise1[a_index] * ComputeHostSigmoid(pointwise1[b_index]);
++            masked_glu[output_index] = masked ? 0.0f : glu;
++          }
++        }
++      });
+   AppendVulkanHostPhaseTiming(
+       "VulkanEncoderLayerBlock/ConvGluMask", hidden_elements,
+       pw1_elements * static_cast<int64_t>(sizeof(float)), hidden_elements * static_cast<int64_t>(sizeof(float)),
+@@ -1367,7 +1383,7 @@ Status ComputeHostConvModuleBlock(const float* norm_conv,
+   std::vector<float> depthwise(static_cast<size_t>(hidden_elements));
+   const auto depthwise_start = PhaseClock::now();
+   ComputeHostDepthwiseConv1d(masked_glu.data(), conv_dw_weight, conv_dw_bias, depthwise.data(), batch,
+-                             sequence_length, hidden_size, kernel_size);
++                             sequence_length, hidden_size, kernel_size, thread_pool);
+   AppendVulkanHostPhaseTiming(
+       "VulkanEncoderLayerBlock/ConvDepthwise", hidden_elements,
+       hidden_elements * static_cast<int64_t>(sizeof(float)), hidden_elements * static_cast<int64_t>(sizeof(float)),
+@@ -1375,9 +1391,15 @@ Status ComputeHostConvModuleBlock(const float* norm_conv,
+ 
+   std::vector<float> activated(depthwise.size());
+   const auto activation_start = PhaseClock::now();
+-  for (size_t i = 0; i < depthwise.size(); ++i) {
+-    activated[i] = depthwise[i] * ComputeHostSigmoid(depthwise[i]);
+-  }
++  concurrency::ThreadPool::TryParallelFor(
++      thread_pool,
++      static_cast<std::ptrdiff_t>(depthwise.size()),
++      {static_cast<double>(sizeof(float)), static_cast<double>(sizeof(float)), 8.0},
++      [&](std::ptrdiff_t first, std::ptrdiff_t last) {
++        for (std::ptrdiff_t i = first; i < last; ++i) {
++          activated[static_cast<size_t>(i)] = depthwise[static_cast<size_t>(i)] * ComputeHostSigmoid(depthwise[static_cast<size_t>(i)]);
++        }
++      });
+   AppendVulkanHostPhaseTiming(
+       "VulkanEncoderLayerBlock/ConvActivation", hidden_elements,
+       hidden_elements * static_cast<int64_t>(sizeof(float)), hidden_elements * static_cast<int64_t>(sizeof(float)),

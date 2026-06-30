@@ -1,0 +1,53 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -6,6 +6,7 @@
+ #include <cstring>
+ #include <limits>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <vector>
+
+@@ -137,10 +138,16 @@
+       return Status::OK();
+     }
+
+-    std::unique_ptr<vulkan::VulkanMatMulRuntime> runtime;
+-    ORT_RETURN_IF_ERROR(vulkan::VulkanMatMulRuntime::Create(runtime));
+-    return runtime->Compute(a->Data<float>(), b->Data<float>(), y->MutableData<float>(), *shape);
+-  }
++    std::lock_guard<std::mutex> lock(runtime_mutex_);
++    if (!runtime_) {
++      ORT_RETURN_IF_ERROR(vulkan::VulkanMatMulRuntime::Create(runtime_));
++    }
++    return runtime_->Compute(a->Data<float>(), b->Data<float>(), y->MutableData<float>(), *shape);
++  }
++
++ private:
++  mutable std::mutex runtime_mutex_;
++  mutable std::unique_ptr<vulkan::VulkanMatMulRuntime> runtime_;
+ };
+
+ class VulkanElementwise : public OpKernel {
+@@ -163,13 +170,17 @@
+     auto shape = TryCreateElementwiseShape(a->Shape(), b->Shape(), y->Shape());
+     ORT_RETURN_IF_NOT(shape.has_value(), "Vulkan elementwise could not create supported runtime shape");
+
+-    std::unique_ptr<vulkan::VulkanElementwiseRuntime> runtime;
+-    ORT_RETURN_IF_ERROR(vulkan::VulkanElementwiseRuntime::Create(runtime));
+-    return runtime->Compute(a->Data<float>(), b->Data<float>(), y->MutableData<float>(), *shape, op_);
++    std::lock_guard<std::mutex> lock(runtime_mutex_);
++    if (!runtime_) {
++      ORT_RETURN_IF_ERROR(vulkan::VulkanElementwiseRuntime::Create(runtime_));
++    }
++    return runtime_->Compute(a->Data<float>(), b->Data<float>(), y->MutableData<float>(), *shape, op_);
+   }
+
+  private:
+   vulkan::VulkanElementwiseOp op_;
++  mutable std::mutex runtime_mutex_;
++  mutable std::unique_ptr<vulkan::VulkanElementwiseRuntime> runtime_;
+ };
+
+ class VulkanAdd final : public VulkanElementwise {

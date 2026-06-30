@@ -1,0 +1,488 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+@@ -31,12 +31,17 @@
+ 
+   Status Initialize();
+   Status PickPhysicalDevice();
++  struct CachedHostBuffer {
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkDeviceSize capacity = 0;
++    void* mapped = nullptr;
++  };
++
+   Status CreateDeviceAndQueue();
+   Status CreatePipelineObjects();
+-  Status EnsureHostBuffer(VkDeviceSize size,
+-                          VkBuffer& buffer,
+-                          VkDeviceMemory& memory,
+-                          VkDeviceSize& capacity) const;
++  Status EnsureHostBuffer(VkDeviceSize size, CachedHostBuffer& cached_buffer) const;
++  void ReleaseHostBuffer(CachedHostBuffer& cached_buffer) const;
+   Status EnsureDescriptorSet() const;
+   Status EnsureCommandResources() const;
+ 
+@@ -52,17 +57,11 @@
+   VkPipeline pipeline_ = VK_NULL_HANDLE;
+   VkCommandPool command_pool_ = VK_NULL_HANDLE;
+ 
+-  mutable VkBuffer a_buffer_ = VK_NULL_HANDLE;
+-  mutable VkDeviceMemory a_memory_ = VK_NULL_HANDLE;
+-  mutable VkDeviceSize a_capacity_ = 0;
+-  mutable VkBuffer b_buffer_ = VK_NULL_HANDLE;
+-  mutable VkDeviceMemory b_memory_ = VK_NULL_HANDLE;
+-  mutable VkDeviceSize b_capacity_ = 0;
++  mutable CachedHostBuffer a_buffer_;
++  mutable CachedHostBuffer b_buffer_;
+   mutable const float* cached_b_ptr_ = nullptr;
+   mutable VkDeviceSize cached_b_size_ = 0;
+-  mutable VkBuffer y_buffer_ = VK_NULL_HANDLE;
+-  mutable VkDeviceMemory y_memory_ = VK_NULL_HANDLE;
+-  mutable VkDeviceSize y_capacity_ = 0;
++  mutable CachedHostBuffer y_buffer_;
+   mutable VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
+   mutable VkDescriptorSet descriptor_set_ = VK_NULL_HANDLE;
+   mutable VkCommandBuffer command_buffer_ = VK_NULL_HANDLE;
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+@@ -260,8 +260,12 @@
+   VkBuffer buffer = VK_NULL_HANDLE;
+   VkDeviceMemory memory = VK_NULL_HANDLE;
+   VkDeviceSize size = 0;
++  void* mapped = nullptr;
+ 
+   ~ScopedBuffer() {
++    if (mapped != nullptr) {
++      vkUnmapMemory(device, memory);
++    }
+     if (buffer != VK_NULL_HANDLE) {
+       vkDestroyBuffer(device, buffer, nullptr);
+     }
+@@ -300,25 +304,25 @@
+                          "Vulkan MatMul failed to allocate buffer memory");
+   ORT_RETURN_IF_VK_ERROR(vkBindBufferMemory(device, out.buffer, out.memory, 0),
+                          "Vulkan MatMul failed to bind buffer memory");
+-
+-  return Status::OK();
+-}
+-
+-Status CopyToBuffer(VkDevice device, const void* src, VkDeviceSize size, VkDeviceMemory dst_memory) {
+-  void* mapped = nullptr;
+-  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, dst_memory, 0, size, 0, &mapped),
+-                         "Vulkan MatMul failed to map input buffer");
+-  std::memcpy(mapped, src, static_cast<size_t>(size));
+-  vkUnmapMemory(device, dst_memory);
+-  return Status::OK();
+-}
+-
+-Status CopyFromBuffer(VkDevice device, VkDeviceMemory src_memory, VkDeviceSize size, void* dst) {
+-  void* mapped = nullptr;
+-  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, src_memory, 0, size, 0, &mapped),
+-                         "Vulkan MatMul failed to map output buffer");
+-  std::memcpy(dst, mapped, static_cast<size_t>(size));
+-  vkUnmapMemory(device, src_memory);
++  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, out.memory, 0, size, 0, &out.mapped),
++                         "Vulkan MatMul failed to persistently map host buffer");
++
++  return Status::OK();
++}
++
++Status CopyToBuffer(const void* src, VkDeviceSize size, void* dst_mapped) {
++  if (dst_mapped == nullptr) {
++    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan MatMul received unmapped input buffer");
++  }
++  std::memcpy(dst_mapped, src, static_cast<size_t>(size));
++  return Status::OK();
++}
++
++Status CopyFromBuffer(const void* src_mapped, VkDeviceSize size, void* dst) {
++  if (src_mapped == nullptr) {
++    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan MatMul received unmapped output buffer");
++  }
++  std::memcpy(dst, src_mapped, static_cast<size_t>(size));
+   return Status::OK();
+ }
+ 
+@@ -343,24 +347,9 @@
+     if (descriptor_pool_ != VK_NULL_HANDLE) {
+       vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr);
+     }
+-    if (a_buffer_ != VK_NULL_HANDLE) {
+-      vkDestroyBuffer(device_, a_buffer_, nullptr);
+-    }
+-    if (a_memory_ != VK_NULL_HANDLE) {
+-      vkFreeMemory(device_, a_memory_, nullptr);
+-    }
+-    if (b_buffer_ != VK_NULL_HANDLE) {
+-      vkDestroyBuffer(device_, b_buffer_, nullptr);
+-    }
+-    if (b_memory_ != VK_NULL_HANDLE) {
+-      vkFreeMemory(device_, b_memory_, nullptr);
+-    }
+-    if (y_buffer_ != VK_NULL_HANDLE) {
+-      vkDestroyBuffer(device_, y_buffer_, nullptr);
+-    }
+-    if (y_memory_ != VK_NULL_HANDLE) {
+-      vkFreeMemory(device_, y_memory_, nullptr);
+-    }
++    ReleaseHostBuffer(a_buffer_);
++    ReleaseHostBuffer(b_buffer_);
++    ReleaseHostBuffer(y_buffer_);
+     if (command_pool_ != VK_NULL_HANDLE) {
+       vkDestroyCommandPool(device_, command_pool_, nullptr);
+     }
+@@ -514,31 +503,41 @@
+   return Status::OK();
+ }
+ 
+-Status VulkanMatMulRuntime::EnsureHostBuffer(VkDeviceSize size,
+-                                             VkBuffer& buffer,
+-                                             VkDeviceMemory& memory,
+-                                             VkDeviceSize& capacity) const {
+-  if (capacity >= size && buffer != VK_NULL_HANDLE && memory != VK_NULL_HANDLE) {
++Status VulkanMatMulRuntime::EnsureHostBuffer(VkDeviceSize size, CachedHostBuffer& cached_buffer) const {
++  if (cached_buffer.capacity >= size && cached_buffer.buffer != VK_NULL_HANDLE &&
++      cached_buffer.memory != VK_NULL_HANDLE && cached_buffer.mapped != nullptr) {
+     return Status::OK();
+   }
+-  if (buffer != VK_NULL_HANDLE) {
+-    vkDestroyBuffer(device_, buffer, nullptr);
+-    buffer = VK_NULL_HANDLE;
+-  }
+-  if (memory != VK_NULL_HANDLE) {
+-    vkFreeMemory(device_, memory, nullptr);
+-    memory = VK_NULL_HANDLE;
+-  }
++
++  ReleaseHostBuffer(cached_buffer);
+ 
+   ScopedBuffer temporary;
+   ORT_RETURN_IF_ERROR(CreateHostBuffer(device_, memory_properties_, size, temporary));
+-  buffer = temporary.buffer;
+-  memory = temporary.memory;
+-  capacity = temporary.size;
++  cached_buffer.buffer = temporary.buffer;
++  cached_buffer.memory = temporary.memory;
++  cached_buffer.capacity = temporary.size;
++  cached_buffer.mapped = temporary.mapped;
+   temporary.buffer = VK_NULL_HANDLE;
+   temporary.memory = VK_NULL_HANDLE;
+   temporary.size = 0;
+-  return Status::OK();
++  temporary.mapped = nullptr;
++  return Status::OK();
++}
++
++void VulkanMatMulRuntime::ReleaseHostBuffer(CachedHostBuffer& cached_buffer) const {
++  if (cached_buffer.mapped != nullptr) {
++    vkUnmapMemory(device_, cached_buffer.memory);
++    cached_buffer.mapped = nullptr;
++  }
++  if (cached_buffer.buffer != VK_NULL_HANDLE) {
++    vkDestroyBuffer(device_, cached_buffer.buffer, nullptr);
++    cached_buffer.buffer = VK_NULL_HANDLE;
++  }
++  if (cached_buffer.memory != VK_NULL_HANDLE) {
++    vkFreeMemory(device_, cached_buffer.memory, nullptr);
++    cached_buffer.memory = VK_NULL_HANDLE;
++  }
++  cached_buffer.capacity = 0;
+ }
+ 
+ Status VulkanMatMulRuntime::EnsureDescriptorSet() const {
+@@ -597,15 +596,15 @@
+   const VkDeviceSize y_size = static_cast<VkDeviceSize>(shape.batches) * shape.m * shape.n * sizeof(float);
+ 
+   const auto total_start = PhaseClock::now();
+-  ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_, a_memory_, a_capacity_));
+-  ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_, b_memory_, b_capacity_));
+-  ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_, y_memory_, y_capacity_));
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_));
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_));
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_));
+   const auto buffer_done = PhaseClock::now();
+ 
+-  ORT_RETURN_IF_ERROR(CopyToBuffer(device_, a, a_size, a_memory_));
++  ORT_RETURN_IF_ERROR(CopyToBuffer(a, a_size, a_buffer_.mapped));
+   bool rhs_upload_skipped = true;
+   if (cached_b_ptr_ != b || cached_b_size_ != b_size) {
+-    ORT_RETURN_IF_ERROR(CopyToBuffer(device_, b, b_size, b_memory_));
++    ORT_RETURN_IF_ERROR(CopyToBuffer(b, b_size, b_buffer_.mapped));
+     cached_b_ptr_ = b;
+     cached_b_size_ = b_size;
+     rhs_upload_skipped = false;
+@@ -622,9 +621,9 @@
+   PhaseTimePoint download_done{};
+   Status status = [&]() -> Status {
+     std::array<VkDescriptorBufferInfo, 3> buffer_infos{{
+-        {a_buffer_, 0, a_size},
+-        {b_buffer_, 0, b_size},
+-        {y_buffer_, 0, y_size},
++        {a_buffer_.buffer, 0, a_size},
++        {b_buffer_.buffer, 0, b_size},
++        {y_buffer_.buffer, 0, y_size},
+     }};
+     std::array<VkWriteDescriptorSet, 3> writes{};
+     for (uint32_t i = 0; i < writes.size(); ++i) {
+@@ -657,7 +656,7 @@
+     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-    barrier.buffer = y_buffer_;
++    barrier.buffer = y_buffer_.buffer;
+     barrier.offset = 0;
+     barrier.size = y_size;
+     vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+@@ -676,7 +675,7 @@
+                            "Vulkan MatMul failed while waiting for compute completion");
+     submit_wait_done = PhaseClock::now();
+ 
+-    ORT_RETURN_IF_ERROR(CopyFromBuffer(device_, y_memory_, y_size, y));
++    ORT_RETURN_IF_ERROR(CopyFromBuffer(y_buffer_.mapped, y_size, y));
+     download_done = PhaseClock::now();
+     return Status::OK();
+   }();
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
+@@ -42,12 +42,17 @@
+ 
+   Status Initialize();
+   Status PickPhysicalDevice();
++  struct CachedHostBuffer {
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkDeviceSize capacity = 0;
++    void* mapped = nullptr;
++  };
++
+   Status CreateDeviceAndQueue();
+   Status CreatePipelineObjects();
+-  Status EnsureHostBuffer(VkDeviceSize size,
+-                          VkBuffer& buffer,
+-                          VkDeviceMemory& memory,
+-                          VkDeviceSize& capacity) const;
++  Status EnsureHostBuffer(VkDeviceSize size, CachedHostBuffer& cached_buffer) const;
++  void ReleaseHostBuffer(CachedHostBuffer& cached_buffer) const;
+   Status EnsureDescriptorSet() const;
+   Status EnsureCommandResources() const;
+ 
+@@ -63,15 +68,9 @@
+   VkPipeline pipeline_ = VK_NULL_HANDLE;
+   VkCommandPool command_pool_ = VK_NULL_HANDLE;
+ 
+-  mutable VkBuffer a_buffer_ = VK_NULL_HANDLE;
+-  mutable VkDeviceMemory a_memory_ = VK_NULL_HANDLE;
+-  mutable VkDeviceSize a_capacity_ = 0;
+-  mutable VkBuffer b_buffer_ = VK_NULL_HANDLE;
+-  mutable VkDeviceMemory b_memory_ = VK_NULL_HANDLE;
+-  mutable VkDeviceSize b_capacity_ = 0;
+-  mutable VkBuffer y_buffer_ = VK_NULL_HANDLE;
+-  mutable VkDeviceMemory y_memory_ = VK_NULL_HANDLE;
+-  mutable VkDeviceSize y_capacity_ = 0;
++  mutable CachedHostBuffer a_buffer_;
++  mutable CachedHostBuffer b_buffer_;
++  mutable CachedHostBuffer y_buffer_;
+   mutable VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
+   mutable VkDescriptorSet descriptor_set_ = VK_NULL_HANDLE;
+   mutable VkCommandBuffer command_buffer_ = VK_NULL_HANDLE;
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+@@ -255,8 +255,12 @@
+   VkBuffer buffer = VK_NULL_HANDLE;
+   VkDeviceMemory memory = VK_NULL_HANDLE;
+   VkDeviceSize size = 0;
++  void* mapped = nullptr;
+ 
+   ~ScopedBuffer() {
++    if (mapped != nullptr) {
++      vkUnmapMemory(device, memory);
++    }
+     if (buffer != VK_NULL_HANDLE) {
+       vkDestroyBuffer(device, buffer, nullptr);
+     }
+@@ -295,25 +299,25 @@
+                          "Vulkan elementwise failed to allocate buffer memory");
+   ORT_RETURN_IF_VK_ERROR(vkBindBufferMemory(device, out.buffer, out.memory, 0),
+                          "Vulkan elementwise failed to bind buffer memory");
+-
+-  return Status::OK();
+-}
+-
+-Status CopyToBuffer(VkDevice device, const void* src, VkDeviceSize size, VkDeviceMemory dst_memory) {
+-  void* mapped = nullptr;
+-  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, dst_memory, 0, size, 0, &mapped),
+-                         "Vulkan elementwise failed to map input buffer");
+-  std::memcpy(mapped, src, static_cast<size_t>(size));
+-  vkUnmapMemory(device, dst_memory);
+-  return Status::OK();
+-}
+-
+-Status CopyFromBuffer(VkDevice device, VkDeviceMemory src_memory, VkDeviceSize size, void* dst) {
+-  void* mapped = nullptr;
+-  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, src_memory, 0, size, 0, &mapped),
+-                         "Vulkan elementwise failed to map output buffer");
+-  std::memcpy(dst, mapped, static_cast<size_t>(size));
+-  vkUnmapMemory(device, src_memory);
++  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, out.memory, 0, size, 0, &out.mapped),
++                         "Vulkan elementwise failed to persistently map host buffer");
++
++  return Status::OK();
++}
++
++Status CopyToBuffer(const void* src, VkDeviceSize size, void* dst_mapped) {
++  if (dst_mapped == nullptr) {
++    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan elementwise received unmapped input buffer");
++  }
++  std::memcpy(dst_mapped, src, static_cast<size_t>(size));
++  return Status::OK();
++}
++
++Status CopyFromBuffer(const void* src_mapped, VkDeviceSize size, void* dst) {
++  if (src_mapped == nullptr) {
++    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan elementwise received unmapped output buffer");
++  }
++  std::memcpy(dst, src_mapped, static_cast<size_t>(size));
+   return Status::OK();
+ }
+ 
+@@ -338,24 +342,9 @@
+     if (descriptor_pool_ != VK_NULL_HANDLE) {
+       vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr);
+     }
+-    if (a_buffer_ != VK_NULL_HANDLE) {
+-      vkDestroyBuffer(device_, a_buffer_, nullptr);
+-    }
+-    if (a_memory_ != VK_NULL_HANDLE) {
+-      vkFreeMemory(device_, a_memory_, nullptr);
+-    }
+-    if (b_buffer_ != VK_NULL_HANDLE) {
+-      vkDestroyBuffer(device_, b_buffer_, nullptr);
+-    }
+-    if (b_memory_ != VK_NULL_HANDLE) {
+-      vkFreeMemory(device_, b_memory_, nullptr);
+-    }
+-    if (y_buffer_ != VK_NULL_HANDLE) {
+-      vkDestroyBuffer(device_, y_buffer_, nullptr);
+-    }
+-    if (y_memory_ != VK_NULL_HANDLE) {
+-      vkFreeMemory(device_, y_memory_, nullptr);
+-    }
++    ReleaseHostBuffer(a_buffer_);
++    ReleaseHostBuffer(b_buffer_);
++    ReleaseHostBuffer(y_buffer_);
+     if (command_pool_ != VK_NULL_HANDLE) {
+       vkDestroyCommandPool(device_, command_pool_, nullptr);
+     }
+@@ -509,31 +498,41 @@
+   return Status::OK();
+ }
+ 
+-Status VulkanElementwiseRuntime::EnsureHostBuffer(VkDeviceSize size,
+-                                                  VkBuffer& buffer,
+-                                                  VkDeviceMemory& memory,
+-                                                  VkDeviceSize& capacity) const {
+-  if (capacity >= size && buffer != VK_NULL_HANDLE && memory != VK_NULL_HANDLE) {
++Status VulkanElementwiseRuntime::EnsureHostBuffer(VkDeviceSize size, CachedHostBuffer& cached_buffer) const {
++  if (cached_buffer.capacity >= size && cached_buffer.buffer != VK_NULL_HANDLE &&
++      cached_buffer.memory != VK_NULL_HANDLE && cached_buffer.mapped != nullptr) {
+     return Status::OK();
+   }
+-  if (buffer != VK_NULL_HANDLE) {
+-    vkDestroyBuffer(device_, buffer, nullptr);
+-    buffer = VK_NULL_HANDLE;
+-  }
+-  if (memory != VK_NULL_HANDLE) {
+-    vkFreeMemory(device_, memory, nullptr);
+-    memory = VK_NULL_HANDLE;
+-  }
++
++  ReleaseHostBuffer(cached_buffer);
+ 
+   ScopedBuffer temporary;
+   ORT_RETURN_IF_ERROR(CreateHostBuffer(device_, memory_properties_, size, temporary));
+-  buffer = temporary.buffer;
+-  memory = temporary.memory;
+-  capacity = temporary.size;
++  cached_buffer.buffer = temporary.buffer;
++  cached_buffer.memory = temporary.memory;
++  cached_buffer.capacity = temporary.size;
++  cached_buffer.mapped = temporary.mapped;
+   temporary.buffer = VK_NULL_HANDLE;
+   temporary.memory = VK_NULL_HANDLE;
+   temporary.size = 0;
+-  return Status::OK();
++  temporary.mapped = nullptr;
++  return Status::OK();
++}
++
++void VulkanElementwiseRuntime::ReleaseHostBuffer(CachedHostBuffer& cached_buffer) const {
++  if (cached_buffer.mapped != nullptr) {
++    vkUnmapMemory(device_, cached_buffer.memory);
++    cached_buffer.mapped = nullptr;
++  }
++  if (cached_buffer.buffer != VK_NULL_HANDLE) {
++    vkDestroyBuffer(device_, cached_buffer.buffer, nullptr);
++    cached_buffer.buffer = VK_NULL_HANDLE;
++  }
++  if (cached_buffer.memory != VK_NULL_HANDLE) {
++    vkFreeMemory(device_, cached_buffer.memory, nullptr);
++    cached_buffer.memory = VK_NULL_HANDLE;
++  }
++  cached_buffer.capacity = 0;
+ }
+ 
+ Status VulkanElementwiseRuntime::EnsureDescriptorSet() const {
+@@ -599,13 +598,13 @@
+   const VkDeviceSize y_size = static_cast<VkDeviceSize>(shape.element_count) * sizeof(float);
+ 
+   const auto total_start = PhaseClock::now();
+-  ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_, a_memory_, a_capacity_));
+-  ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_, b_memory_, b_capacity_));
+-  ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_, y_memory_, y_capacity_));
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_));
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_));
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_));
+   const auto buffer_done = PhaseClock::now();
+ 
+-  ORT_RETURN_IF_ERROR(CopyToBuffer(device_, a, a_size, a_memory_));
+-  ORT_RETURN_IF_ERROR(CopyToBuffer(device_, b, b_size, b_memory_));
++  ORT_RETURN_IF_ERROR(CopyToBuffer(a, a_size, a_buffer_.mapped));
++  ORT_RETURN_IF_ERROR(CopyToBuffer(b, b_size, b_buffer_.mapped));
+   const auto upload_done = PhaseClock::now();
+ 
+   ORT_RETURN_IF_ERROR(EnsureDescriptorSet());
+@@ -618,9 +617,9 @@
+   PhaseTimePoint download_done{};
+   Status status = [&]() -> Status {
+     std::array<VkDescriptorBufferInfo, 3> buffer_infos{{
+-        {a_buffer_, 0, a_size},
+-        {b_buffer_, 0, b_size},
+-        {y_buffer_, 0, y_size},
++        {a_buffer_.buffer, 0, a_size},
++        {b_buffer_.buffer, 0, b_size},
++        {y_buffer_.buffer, 0, y_size},
+     }};
+     std::array<VkWriteDescriptorSet, 3> writes{};
+     for (uint32_t i = 0; i < writes.size(); ++i) {
+@@ -654,7 +653,7 @@
+     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-    barrier.buffer = y_buffer_;
++    barrier.buffer = y_buffer_.buffer;
+     barrier.offset = 0;
+     barrier.size = y_size;
+     vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+@@ -673,7 +672,7 @@
+                            "Vulkan elementwise failed while waiting for compute completion");
+     submit_wait_done = PhaseClock::now();
+ 
+-    ORT_RETURN_IF_ERROR(CopyFromBuffer(device_, y_memory_, y_size, y));
++    ORT_RETURN_IF_ERROR(CopyFromBuffer(y_buffer_.mapped, y_size, y));
+     download_done = PhaseClock::now();
+     return Status::OK();
+   }();

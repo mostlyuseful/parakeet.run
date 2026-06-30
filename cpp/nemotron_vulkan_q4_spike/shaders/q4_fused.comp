@@ -1,0 +1,40 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputBuf  { float  v[]; } input_buf;
+layout(std430, binding = 1) readonly buffer Q4Buf    { uint   v[]; } q4_buf;
+layout(std430, binding = 2) readonly buffer ScaleBuf { float  v[]; } scale_buf;
+layout(std430, binding = 3) buffer        OutputBuf { float  v[]; } output_buf;
+
+layout(push_constant, std430) uniform Params {
+    uint rows, K, N, blocks, n_blocks, k_pairs, tile_cols;
+    uint debug_mode;
+} params;
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint nb  = gl_WorkGroupID.x;
+    uint col = gl_LocalInvocationID.x;
+    if (row >= params.rows || nb >= params.n_blocks) return;
+
+    const uint tc = params.tile_cols;
+    float accum = 0.0;
+
+    for (uint block = 0u; block < params.blocks; ++block) {
+        float scale = scale_buf.v[(block * params.n_blocks + nb) * tc + col];
+        uint in_off = row * params.K + block * 128u;
+        for (uint kp = 0u; kp < params.k_pairs; ++kp) {
+            uint u32_idx = ((block * params.n_blocks + nb) * params.k_pairs + kp) * (tc / 4u) + (col / 4u);
+            uint shift = (col & 3u) * 8u;
+            uint byte_val = (q4_buf.v[u32_idx] >> shift) & 0xFFu;
+            int lo_i = int(byte_val & 0x0Fu) - 8;
+            int hi_i = int((byte_val >> 4) & 0x0Fu) - 8;
+            float a0 = input_buf.v[in_off + kp * 2u];
+            float a1 = input_buf.v[in_off + kp * 2u + 1u];
+            accum += a0 * scale * float(lo_i);
+            accum += a1 * scale * float(hi_i);
+        }
+    }
+    output_buf.v[row * params.N + nb * tc + col] = accum;
+}

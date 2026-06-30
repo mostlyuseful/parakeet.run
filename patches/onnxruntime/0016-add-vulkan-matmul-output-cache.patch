@@ -1,0 +1,237 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+@@ -19,13 +19,24 @@
+ // constrained and testable.
+ class VulkanMatMulRuntime final {
+  public:
++  struct OutputBufferInfo {
++    VkBuffer buffer = VK_NULL_HANDLE;
++    void* mapped = nullptr;
++    VkDeviceSize size = 0;
++  };
++
+   static Status Create(std::unique_ptr<VulkanMatMulRuntime>& runtime);
+ 
+   VulkanMatMulRuntime(const VulkanMatMulRuntime&) = delete;
+   VulkanMatMulRuntime& operator=(const VulkanMatMulRuntime&) = delete;
+   ~VulkanMatMulRuntime();
+ 
+-  Status Compute(const float* a, const float* b, float* y, const VulkanMatMulShape& shape) const;
++  Status Compute(const float* a,
++                const float* b,
++                float* y,
++                const VulkanMatMulShape& shape,
++                bool materialize_output,
++                OutputBufferInfo& output_info) const;
+ 
+  private:
+   VulkanMatMulRuntime() = default;
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+@@ -560,7 +560,12 @@
+   return Status::OK();
+ }
+ 
+-Status VulkanMatMulRuntime::Compute(const float* a, const float* b, float* y, const VulkanMatMulShape& shape) const {
++Status VulkanMatMulRuntime::Compute(const float* a,
++                                  const float* b,
++                                  float* y,
++                                  const VulkanMatMulShape& shape,
++                                  bool materialize_output,
++                                  OutputBufferInfo& output_info) const {
+   if (a == nullptr || b == nullptr || y == nullptr) {
+     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Vulkan MatMul received null tensor data");
+   }
+@@ -569,6 +574,8 @@
+   const VkDeviceSize b_size = static_cast<VkDeviceSize>(shape.k) * shape.n * sizeof(float);
+   const VkDeviceSize y_size = static_cast<VkDeviceSize>(shape.batches) * shape.m * shape.n * sizeof(float);
+ 
++  output_info = {VK_NULL_HANDLE, nullptr, 0};
++
+   const auto total_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_));
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_));
+@@ -649,12 +656,15 @@
+                            "Vulkan MatMul failed while waiting for compute completion");
+     submit_wait_done = PhaseClock::now();
+ 
+-    ORT_RETURN_IF_ERROR(CopyFromBuffer(y_buffer_.mapped, y_size, y));
++    if (materialize_output) {
++      ORT_RETURN_IF_ERROR(CopyFromBuffer(y_buffer_.mapped, y_size, y));
++    }
+     download_done = PhaseClock::now();
+     return Status::OK();
+   }();
+ 
+   if (status.IsOK()) {
++    output_info = {y_buffer_.buffer, y_buffer_.mapped, y_size};
+     AppendVulkanPhaseTiming("MatMul",
+                             shape.batches * shape.m * shape.n,
+                             a_size + (rhs_upload_skipped ? 0 : b_size),
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -11,6 +11,8 @@
+ #include <memory>
+ #include <mutex>
+ #include <optional>
++#include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "core/framework/kernel_registry.h"
+@@ -73,6 +75,60 @@
+       << "}\n";
+ }
+ 
++
++struct VulkanMatMulResidencyEntry {
++  VkBuffer device_buffer = VK_NULL_HANDLE;
++  const void* mapped_buffer = nullptr;
++  VkDeviceSize size = 0;
++};
++
++std::mutex& VulkanMatMulResidencyMutex() {
++  static std::mutex mutex;
++  return mutex;
++}
++
++std::unordered_map<std::string, VulkanMatMulResidencyEntry>& VulkanMatMulResidencyCache() {
++  static std::unordered_map<std::string, VulkanMatMulResidencyEntry> cache;
++  return cache;
++}
++
++void UpdateVulkanMatMulResidency(const std::string& tensor_name,
++                                const vulkan::VulkanMatMulRuntime::OutputBufferInfo& info) {
++  if (tensor_name.empty() || info.buffer == VK_NULL_HANDLE || info.mapped == nullptr || info.size == 0) {
++    return;
++  }
++
++  std::lock_guard<std::mutex> lock(VulkanMatMulResidencyMutex());
++  VulkanMatMulResidencyCache()[tensor_name] = VulkanMatMulResidencyEntry{info.buffer, info.mapped, info.size};
++}
++
++void ClearVulkanMatMulResidency(const std::string& tensor_name) {
++  if (tensor_name.empty()) {
++    return;
++  }
++
++  std::lock_guard<std::mutex> lock(VulkanMatMulResidencyMutex());
++  VulkanMatMulResidencyCache().erase(tensor_name);
++}
++
++const float* ResolveInputDataOrMaterializedBuffer(const std::string& tensor_name,
++                                                 const float* fallback,
++                                                 int64_t required_elements) {
++  if (tensor_name.empty() || fallback == nullptr || required_elements <= 0) {
++    return fallback;
++  }
++
++  const auto byte_count = static_cast<VkDeviceSize>(required_elements) * sizeof(float);
++  std::lock_guard<std::mutex> lock(VulkanMatMulResidencyMutex());
++  auto it = VulkanMatMulResidencyCache().find(tensor_name);
++  if (it == VulkanMatMulResidencyCache().end() || it->second.mapped_buffer == nullptr ||
++      it->second.size < byte_count || it->second.device_buffer == VK_NULL_HANDLE) {
++    return fallback;
++  }
++
++  return reinterpret_cast<const float*>(it->second.mapped_buffer);
++}
++
+ std::optional<TensorShape> TryCreateElementwiseOutputShape(const TensorShape& a_shape,
+                                                            const TensorShape& b_shape) {
+   const int64_t a_size = a_shape.Size();
+@@ -128,6 +184,25 @@
+                                         static_cast<uint32_t>(b_size)};
+ }
+ 
++bool AllDirectOutputConsumersAreVulkan(const Node& node) {
++  bool has_consumer = false;
++  for (auto it = node.OutputNodesBegin(); it != node.OutputNodesEnd(); ++it) {
++    has_consumer = true;
++    if (it->GetExecutionProviderType() != kVulkanExecutionProvider) {
++      return false;
++    }
++  }
++  return has_consumer;
++}
++
++template <typename NodeArgContainer>
++const std::string* TensorArgName(const NodeArgContainer& tensors, size_t index) {
++  if (index >= tensors.size()) {
++    return nullptr;
++  }
++  return &tensors[index]->Name();
++}
++
+ uint32_t ElementwiseInputIndex(uint32_t output_index, uint32_t input_size, uint32_t element_count) {
+   if (input_size == element_count) {
+     return output_index;
+@@ -219,10 +294,20 @@
+     if (!runtime_) {
+       ORT_RETURN_IF_ERROR(vulkan::VulkanMatMulRuntime::Create(runtime_));
+     }
++    const bool materialize_output = !AllDirectOutputConsumersAreVulkan(Node());
++    vulkan::VulkanMatMulRuntime::OutputBufferInfo output_info{};
+     float* y_data = y->MutableData<float>();
+-    ORT_RETURN_IF_ERROR(runtime_->Compute(a->Data<float>(), b->Data<float>(), y_data, *shape));
++    ORT_RETURN_IF_ERROR(runtime_->Compute(
++        a->Data<float>(), b->Data<float>(), y_data, *shape, materialize_output, output_info));
++    const auto& output_defs = Node().OutputDefs();
++    const std::string* output_name = TensorArgName(output_defs, 0);
++    if (materialize_output) {
++      ClearVulkanMatMulResidency(output_name != nullptr ? *output_name : std::string{});
++    } else {
++      UpdateVulkanMatMulResidency(output_name != nullptr ? *output_name : std::string{}, output_info);
++    }
+     AppendVulkanResidencyTrace("MatMul", a->Data<float>(), b->Data<float>(), y_data,
+-                               a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), false, false);
++                               a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), false, materialize_output);
+     return Status::OK();
+   }
+ 
+@@ -251,14 +336,19 @@
+     auto shape = TryCreateElementwiseShape(a->Shape(), b->Shape(), y->Shape());
+     ORT_RETURN_IF_NOT(shape.has_value(), "Vulkan elementwise could not create supported runtime shape");
+ 
+-    // Until cross-node device residency exists, projection-adjacent Add/Mul
+-    // already receive ORT CPU tensors from the producer MatMul download. Running
+-    // these small glue ops on the host avoids an otherwise redundant upload,
+-    // queue submit/wait, and download for each elementwise node.
++    const auto& input_defs = Node().InputDefs();
++    const std::string* a_name = TensorArgName(input_defs, 0);
++    const std::string* b_name = TensorArgName(input_defs, 1);
++    const std::string empty_name;
++    const float* a_data = ResolveInputDataOrMaterializedBuffer(
++        a_name != nullptr ? *a_name : empty_name, a->Data<float>(), a->Shape().Size());
++    const float* b_data = ResolveInputDataOrMaterializedBuffer(
++        b_name != nullptr ? *b_name : empty_name, b->Data<float>(), b->Shape().Size());
++
+     float* y_data = y->MutableData<float>();
+-    ORT_RETURN_IF_ERROR(ComputeHostElementwise(a->Data<float>(), b->Data<float>(), y_data, *shape, op_));
++    ORT_RETURN_IF_ERROR(ComputeHostElementwise(a_data, b_data, y_data, *shape, op_));
+     AppendVulkanResidencyTrace(op_ == vulkan::VulkanElementwiseOp::Add ? "Add" : "Mul",
+-                               a->Data<float>(), b->Data<float>(), y_data,
++                               a_data, b_data, y_data,
+                                a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), true, false);
+     return Status::OK();
+   }
+@@ -292,11 +382,17 @@
+     const std::vector<int64_t> output_dims = ReadReshapeShape(*shape_tensor, input->Shape(), allow_zero_);
+     Tensor* output = ctx->Output(0, TensorShape(output_dims));
+     const size_t bytes = static_cast<size_t>(input->Shape().Size()) * sizeof(float);
++    const auto& input_defs = Node().InputDefs();
++    const std::string* input_name = TensorArgName(input_defs, 0);
++    const std::string empty_name;
++    const float* input_data = ResolveInputDataOrMaterializedBuffer(
++        input_name != nullptr ? *input_name : empty_name, input->Data<float>(), input->Shape().Size());
++
+     float* output_data = output->MutableData<float>();
+     if (bytes > 0) {
+-      std::memcpy(output_data, input->Data<float>(), bytes);
++      std::memcpy(output_data, input_data, bytes);
+     }
+-    AppendVulkanResidencyTrace("Reshape", input->Data<float>(), nullptr, output_data,
++    AppendVulkanResidencyTrace("Reshape", input_data, nullptr, output_data,
+                                input->Shape().Size(), 0, output->Shape().Size(), false, true);
+     return Status::OK();
+   }

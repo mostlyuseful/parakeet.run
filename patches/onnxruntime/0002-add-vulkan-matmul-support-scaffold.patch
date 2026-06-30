@@ -1,0 +1,149 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_support.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul_support.cc
+new file mode 100644
+index 0000000000..32b789acb5
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_support.cc
+@@ -0,0 +1,99 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#include "core/providers/vulkan/vulkan_matmul_support.h"
++
++#include <limits>
++
++#include "core/graph/constants.h"
++#include "core/graph/graph.h"
++
++namespace onnxruntime {
++namespace vulkan {
++namespace {
++
++bool ToUint32Positive(int64_t value, uint32_t& out) {
++  if (value <= 0 || value > std::numeric_limits<uint32_t>::max()) {
++    return false;
++  }
++  out = static_cast<uint32_t>(value);
++  return true;
++}
++
++std::optional<std::vector<int64_t>> ConcretePositiveDims(const ONNX_NAMESPACE::TensorShapeProto* shape) {
++  if (shape == nullptr) {
++    return std::nullopt;
++  }
++
++  std::vector<int64_t> dims;
++  dims.reserve(static_cast<size_t>(shape->dim_size()));
++  for (const auto& dim : shape->dim()) {
++    if (!dim.has_dim_value() || dim.dim_value() <= 0) {
++      return std::nullopt;
++    }
++    dims.push_back(dim.dim_value());
++  }
++  return dims;
++}
++
++std::optional<VulkanMatMulShape> TryCreateSupportedMatMulDims(const std::vector<int64_t>& a_dims,
++                                                              const std::vector<int64_t>& b_dims) {
++  if (b_dims.size() != 2) {
++    return std::nullopt;
++  }
++
++  VulkanMatMulShape shape{};
++  if (!ToUint32Positive(b_dims[0], shape.k) || !ToUint32Positive(b_dims[1], shape.n)) {
++    return std::nullopt;
++  }
++
++  if (a_dims.size() == 2) {
++    uint32_t a_k = 0;
++    if (!ToUint32Positive(a_dims[0], shape.m) || !ToUint32Positive(a_dims[1], a_k) || a_k != shape.k) {
++      return std::nullopt;
++    }
++    shape.batches = 1;
++    shape.output_dims = {a_dims[0], b_dims[1]};
++    return shape;
++  }
++
++  if (a_dims.size() == 3) {
++    uint32_t a_k = 0;
++    if (!ToUint32Positive(a_dims[0], shape.batches) || !ToUint32Positive(a_dims[1], shape.m) ||
++        !ToUint32Positive(a_dims[2], a_k) || a_k != shape.k) {
++      return std::nullopt;
++    }
++    shape.output_dims = {a_dims[0], a_dims[1], b_dims[1]};
++    return shape;
++  }
++
++  return std::nullopt;
++}
++
++}  // namespace
++
++std::optional<VulkanMatMulShape> TryCreateSupportedMatMulShape(const TensorShape& a_shape,
++                                                               const TensorShape& b_shape) {
++  auto a_dims_span = a_shape.GetDims();
++  auto b_dims_span = b_shape.GetDims();
++  std::vector<int64_t> a_dims(a_dims_span.begin(), a_dims_span.end());
++  std::vector<int64_t> b_dims(b_dims_span.begin(), b_dims_span.end());
++  return TryCreateSupportedMatMulDims(a_dims, b_dims);
++}
++
++bool IsSupportedStaticFp32MatMulNode(const Node& node) {
++  if (node.OpType() != "MatMul" || node.Domain() != kOnnxDomain || node.InputDefs().size() < 2) {
++    return false;
++  }
++
++  auto a_dims = ConcretePositiveDims(node.InputDefs()[0]->Shape());
++  auto b_dims = ConcretePositiveDims(node.InputDefs()[1]->Shape());
++  if (!a_dims || !b_dims) {
++    return false;
++  }
++
++  return TryCreateSupportedMatMulDims(*a_dims, *b_dims).has_value();
++}
++
++}  // namespace vulkan
++}  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_support.h b/onnxruntime/core/providers/vulkan/vulkan_matmul_support.h
+new file mode 100644
+index 0000000000..f330721580
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_support.h
+@@ -0,0 +1,38 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include "core/framework/tensor_shape.h"
++
++namespace onnxruntime {
++class Node;
++
++namespace vulkan {
++
++struct VulkanMatMulShape {
++  uint32_t batches;
++  uint32_t m;
++  uint32_t n;
++  uint32_t k;
++  std::vector<int64_t> output_dims;
++};
++
++// First Vulkan MatMul scope: fp32 tensors with concrete shapes in either
++//   A[M,K] x B[K,N] -> Y[M,N]
++// or the Parakeet encoder projection pattern
++//   A[B,M,K] x B[K,N] -> Y[B,M,N].
++// The kernel registration must use this helper before claiming MatMul nodes so
++// dynamic, broadcasted, integer, or otherwise unsupported MatMul forms stay on
++// CPU/fail according to the caller's provider policy.
++std::optional<VulkanMatMulShape> TryCreateSupportedMatMulShape(const TensorShape& a_shape,
++                                                               const TensorShape& b_shape);
++
++bool IsSupportedStaticFp32MatMulNode(const Node& node);
++
++}  // namespace vulkan
++}  // namespace onnxruntime

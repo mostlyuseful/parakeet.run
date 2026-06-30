@@ -1,0 +1,106 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -20,9 +20,11 @@
+ #include "core/framework/op_kernel.h"
+ #include "core/framework/tensor.h"
+ #include "core/graph/constants.h"
++#include "core/providers/cpu/math/matmul.h"
+ #include "core/providers/vulkan/vulkan_elementwise_runtime.h"
+ #include "core/providers/vulkan/vulkan_matmul_runtime.h"
+ #include "core/providers/vulkan/vulkan_matmul_support.h"
++#include "core/util/math.h"
+ 
+ namespace onnxruntime {
+ namespace {
+@@ -31,6 +33,11 @@
+   return value >= 0 && static_cast<uint64_t>(value) <= std::numeric_limits<uint32_t>::max();
+ }
+ 
++bool UseVulkanMatMulShader() {
++  const char* value = std::getenv("PARAKEET_VULKAN_MATMUL_SHADER");
++  return value != nullptr && value[0] != '\0' && std::string(value) != "0";
++}
++
+ const char* VulkanResidencyTracePath() {
+   const char* path = std::getenv("PARAKEET_VULKAN_RESIDENCY_TRACE");
+   if (path == nullptr || path[0] == '\0') {
+@@ -317,6 +324,22 @@
+   return output_index % input_size;
+ }
+ 
++Status ComputeHostMatMul(const float* a,
++                         const float* b,
++                         float* y,
++                         const vulkan::VulkanMatMulShape& shape,
++                         concurrency::ThreadPool* thread_pool) {
++  for (uint32_t batch = 0; batch < shape.batches; ++batch) {
++    math::MatMul<float>(shape.m, shape.n, shape.k,
++                        a + static_cast<size_t>(batch) * shape.m * shape.k,
++                        b,
++                        y + static_cast<size_t>(batch) * shape.m * shape.n,
++                        thread_pool,
++                        nullptr);
++  }
++  return Status::OK();
++}
++
+ Status ComputeHostElementwise(const float* a,
+                               const float* b,
+                               float* y,
+@@ -378,7 +401,22 @@
+ 
+ class VulkanMatMul final : public OpKernel {
+  public:
+-  explicit VulkanMatMul(const OpKernelInfo& info) : OpKernel(info) {}
++  explicit VulkanMatMul(const OpKernelInfo& info) : OpKernel(info), cpu_matmul_(info) {}
++
++  Status PrePack(const Tensor& tensor,
++                 int input_idx,
++                 AllocatorPtr alloc,
++                 bool& is_packed,
++                 PrePackedWeights* prepacked_weights) override {
++    ORT_UNUSED_PARAMETER(prepacked_weights);
++    if (!UseVulkanMatMulShader()) {
++      ORT_RETURN_IF_ERROR(cpu_matmul_.PrePack(tensor, input_idx, alloc, is_packed, nullptr));
++      is_packed = false;
++      return Status::OK();
++    }
++    is_packed = false;
++    return Status::OK();
++  }
+ 
+   Status Compute(OpKernelContext* ctx) const override {
+     const auto* a = ctx->Input<Tensor>(0);
+@@ -395,8 +433,15 @@
+     }
+ 
+     const auto& input_defs = Node().InputDefs();
++    const auto& output_defs = Node().OutputDefs();
+     const std::string* a_name = TensorArgName(input_defs, 0);
++    const std::string* output_name = TensorArgName(output_defs, 0);
+     const std::string empty_name;
++    if (!UseVulkanMatMulShader()) {
++      ClearVulkanMatMulResidency(output_name != nullptr ? *output_name : std::string{});
++      return cpu_matmul_.Compute(ctx);
++    }
++
+     auto resident_a_entry = LookupVulkanMatMulResidency(
+         a_name != nullptr ? *a_name : empty_name, a->Shape().Size());
+     std::optional<vulkan::VulkanMatMulRuntime::InputBufferInfo> resident_a;
+@@ -414,8 +459,6 @@
+     ORT_RETURN_IF_ERROR(runtime_->Compute(a->Data<float>(), b->Data<float>(), y_data, *shape,
+                                           materialize_output, output_info,
+                                           resident_a.has_value() ? &*resident_a : nullptr));
+-    const auto& output_defs = Node().OutputDefs();
+-    const std::string* output_name = TensorArgName(output_defs, 0);
+     if (HasDirectOutputConsumerOnVulkan(Node())) {
+       UpdateVulkanMatMulResidency(output_name != nullptr ? *output_name : std::string{}, output_info);
+     } else {
+@@ -427,6 +470,7 @@
+   }
+ 
+  private:
++  onnxruntime::MatMul<float> cpu_matmul_;
+   mutable std::mutex runtime_mutex_;
+   mutable std::unique_ptr<vulkan::VulkanMatMulRuntime> runtime_;
+ };

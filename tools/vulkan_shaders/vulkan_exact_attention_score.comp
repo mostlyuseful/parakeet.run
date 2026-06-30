@@ -1,0 +1,103 @@
+#version 450
+
+// Audited exact-attention score kernel.
+// Inputs:
+//   q_u_heads   [heads, T, head_dim]
+//   q_v_heads   [heads, T, head_dim]
+//   k_heads     [heads, T, head_dim]
+//   pe_heads_t  [heads, head_dim, T_pos]
+//   mask        [T, T]
+// Output:
+//   scores      [heads, T, T]
+// Computes:
+//   ((q_u @ k^T) + relative_shift(q_v @ pe)) / scale, then applies mask fill -10000.0.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint T;
+  uint T_pos;
+  uint head_dim;
+  float scale;
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer QUBuffer {
+  float q_u[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer QVBuffer {
+  float q_v[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer KBuffer {
+  float k[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer PEBuffer {
+  float pe[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer MaskBuffer {
+  float mask[];
+};
+
+layout(set = 0, binding = 5, std430) buffer ScoreBuffer {
+  float scores[];
+};
+
+shared float tile_qu[16][16];
+shared float tile_qv[16][16];
+shared float tile_k[16][16];
+shared float tile_pe[16][16];
+
+void main() {
+  uint col = gl_GlobalInvocationID.x;
+  uint row = gl_GlobalInvocationID.y;
+  uint head = gl_GlobalInvocationID.z;
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+
+  if (row >= params.T || col >= params.T) {
+    return;
+  }
+
+  float score_ac = 0.0;
+  float score_bd = 0.0;
+  uint pos_col = (params.T - 1u - row) + col;
+  uint num_tiles = (params.head_dim + 15u) / 16u;
+
+  for (uint tile = 0u; tile < num_tiles; ++tile) {
+    uint d_qu = tile * 16u + lx;
+    uint d_qv = tile * 16u + lx;
+    uint d_k = tile * 16u + ly;
+    uint d_pe = tile * 16u + ly;
+
+    tile_qu[ly][lx] = d_qu < params.head_dim
+        ? q_u[((head * params.T) + row) * params.head_dim + d_qu]
+        : 0.0;
+    tile_qv[ly][lx] = d_qv < params.head_dim
+        ? q_v[((head * params.T) + row) * params.head_dim + d_qv]
+        : 0.0;
+    tile_k[ly][lx] = d_k < params.head_dim
+        ? k[((head * params.T) + col) * params.head_dim + d_k]
+        : 0.0;
+    tile_pe[ly][lx] = (d_pe < params.head_dim && pos_col < params.T_pos)
+        ? pe[((head * params.head_dim) + d_pe) * params.T_pos + pos_col]
+        : 0.0;
+
+    barrier();
+
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      score_ac += tile_qu[ly][kk] * tile_k[kk][lx];
+      score_bd += tile_qv[ly][kk] * tile_pe[kk][lx];
+    }
+
+    barrier();
+  }
+
+  float score = (score_ac + score_bd) / params.scale;
+  if (mask[row * params.T + col] > 0.5) {
+    score = -10000.0;
+  }
+  scores[((head * params.T) + row) * params.T + col] = score;
+}

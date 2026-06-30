@@ -1,0 +1,125 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -96,15 +96,20 @@
+   return cache;
+ }
+ 
+-void UpdateVulkanMatMulResidency(const std::string& tensor_name,
+-                                const vulkan::VulkanMatMulRuntime::OutputBufferInfo& info) {
+-  if (tensor_name.empty() || info.buffer == VK_NULL_HANDLE || info.mapped == nullptr || info.size == 0) {
++void UpdateVulkanMatMulResidencyEntry(const std::string& tensor_name, const VulkanMatMulResidencyEntry& entry) {
++  if (tensor_name.empty() || entry.device_buffer == VK_NULL_HANDLE || entry.mapped_buffer == nullptr || entry.size == 0) {
+     return;
+   }
+ 
+   std::lock_guard<std::mutex> lock(VulkanMatMulResidencyMutex());
+-  VulkanMatMulResidencyCache()[tensor_name] =
+-      VulkanMatMulResidencyEntry{info.buffer, info.mapped, info.size, info.device, info.fence, info.wait_pending};
++  VulkanMatMulResidencyCache()[tensor_name] = entry;
++}
++
++void UpdateVulkanMatMulResidency(const std::string& tensor_name,
++                                const vulkan::VulkanMatMulRuntime::OutputBufferInfo& info) {
++  UpdateVulkanMatMulResidencyEntry(
++      tensor_name, VulkanMatMulResidencyEntry{info.buffer, info.mapped, info.size, info.device, info.fence,
++                                              info.wait_pending});
+ }
+ 
+ void ClearVulkanMatMulResidency(const std::string& tensor_name) {
+@@ -161,6 +166,22 @@
+       << "}\n";
+ }
+ 
++std::optional<VulkanMatMulResidencyEntry> LookupVulkanMatMulResidency(const std::string& tensor_name,
++                                                                       int64_t required_elements) {
++  if (tensor_name.empty() || required_elements <= 0) {
++    return std::nullopt;
++  }
++
++  const auto byte_count = static_cast<VkDeviceSize>(required_elements) * sizeof(float);
++  std::lock_guard<std::mutex> lock(VulkanMatMulResidencyMutex());
++  auto it = VulkanMatMulResidencyCache().find(tensor_name);
++  if (it == VulkanMatMulResidencyCache().end() || it->second.mapped_buffer == nullptr ||
++      it->second.size < byte_count || it->second.device_buffer == VK_NULL_HANDLE) {
++    return std::nullopt;
++  }
++  return it->second;
++}
++
+ Status ResolveInputDataOrMaterializedBuffer(const std::string& tensor_name,
+                                             const float* fallback,
+                                             int64_t required_elements,
+@@ -170,30 +191,28 @@
+     return Status::OK();
+   }
+ 
+-  const auto byte_count = static_cast<VkDeviceSize>(required_elements) * sizeof(float);
+-  std::lock_guard<std::mutex> lock(VulkanMatMulResidencyMutex());
+-  auto it = VulkanMatMulResidencyCache().find(tensor_name);
+-  if (it == VulkanMatMulResidencyCache().end() || it->second.mapped_buffer == nullptr ||
+-      it->second.size < byte_count || it->second.device_buffer == VK_NULL_HANDLE) {
++  auto entry = LookupVulkanMatMulResidency(tensor_name, required_elements);
++  if (!entry.has_value()) {
+     return Status::OK();
+   }
+ 
+-  if (it->second.wait_pending) {
+-    if (it->second.device == VK_NULL_HANDLE || it->second.fence == VK_NULL_HANDLE) {
++  if (entry->wait_pending) {
++    if (entry->device == VK_NULL_HANDLE || entry->fence == VK_NULL_HANDLE) {
+       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan deferred MatMul output is missing wait handles");
+     }
+     const auto wait_start = PhaseClock::now();
+     VkResult wait_result = vkWaitForFences(
+-        it->second.device, 1, &it->second.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
++        entry->device, 1, &entry->fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+     const auto wait_done = PhaseClock::now();
+     if (wait_result != VK_SUCCESS) {
+       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan deferred MatMul wait failed: VkResult=", wait_result);
+     }
+     AppendVulkanDeferredWaitTiming(PhaseMicros(wait_start, wait_done));
+-    it->second.wait_pending = false;
++    entry->wait_pending = false;
++    UpdateVulkanMatMulResidencyEntry(tensor_name, *entry);
+   }
+ 
+-  resolved = reinterpret_cast<const float*>(it->second.mapped_buffer);
++  resolved = reinterpret_cast<const float*>(entry->mapped_buffer);
+   return Status::OK();
+ }
+ 
+@@ -453,16 +472,32 @@
+     Tensor* output = ctx->Output(0, TensorShape(output_dims));
+     const size_t bytes = static_cast<size_t>(input->Shape().Size()) * sizeof(float);
+     const auto& input_defs = Node().InputDefs();
++    const auto& output_defs = Node().OutputDefs();
+     const std::string* input_name = TensorArgName(input_defs, 0);
++    const std::string* output_name = TensorArgName(output_defs, 0);
+     const std::string empty_name;
++
++    float* output_data = output->MutableData<float>();
++    const auto input_tensor_name = input_name != nullptr ? *input_name : empty_name;
++    const auto output_tensor_name = output_name != nullptr ? *output_name : empty_name;
++    if (AllDirectOutputConsumersAreVulkan(Node())) {
++      auto entry = LookupVulkanMatMulResidency(input_tensor_name, input->Shape().Size());
++      if (entry.has_value()) {
++        UpdateVulkanMatMulResidencyEntry(output_tensor_name, *entry);
++        AppendVulkanResidencyTrace("Reshape", reinterpret_cast<const float*>(entry->mapped_buffer), nullptr, output_data,
++                                   input->Shape().Size(), 0, output->Shape().Size(), false, false);
++        return Status::OK();
++      }
++    }
++
+     const float* input_data = nullptr;
+     ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
+-        input_name != nullptr ? *input_name : empty_name, input->Data<float>(), input->Shape().Size(), input_data));
++        input_tensor_name, input->Data<float>(), input->Shape().Size(), input_data));
+ 
+-    float* output_data = output->MutableData<float>();
+     if (bytes > 0) {
+       std::memcpy(output_data, input_data, bytes);
+     }
++    ClearVulkanMatMulResidency(output_tensor_name);
+     AppendVulkanResidencyTrace("Reshape", input_data, nullptr, output_data,
+                                input->Shape().Size(), 0, output->Shape().Size(), false, true);
+     return Status::OK();

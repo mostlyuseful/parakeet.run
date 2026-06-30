@@ -1,0 +1,36 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -3,7 +3,9 @@
+ 
+ #include "core/providers/vulkan/vulkan_execution_provider.h"
+ 
++#include <cstdlib>
+ #include <sstream>
++#include <string>
+ #include <vector>
+ 
+ #include <gsl/gsl>
+@@ -56,6 +58,11 @@
+   return producer->InputDefs().size() > 1 && graph.IsConstantInitializer(producer->InputDefs()[1]->Name(), true);
+ }
+ 
++bool UseVulkanAdjacentGlue() {
++  const char* value = std::getenv("PARAKEET_VULKAN_ADJACENT_GLUE");
++  return value != nullptr && value[0] != '\0' && std::string(value) != "0";
++}
++
+ bool IsSupportedAdjacentElementwiseNode(const GraphViewer& graph, const Node& node) {
+   if ((node.OpType() != "Add" && node.OpType() != "Mul") || node.Domain() != kOnnxDomain) {
+     return false;
+@@ -192,9 +199,9 @@
+         // tensors remain on CPU until broader batched/broadcasted support exists.
+         supported = graph.IsConstantInitializer(node.InputDefs()[1]->Name(), true);
+       }
+-    } else if (node.OpType() == "Add" || node.OpType() == "Mul") {
++    } else if (UseVulkanAdjacentGlue() && (node.OpType() == "Add" || node.OpType() == "Mul")) {
+       supported = IsSupportedAdjacentElementwiseNode(graph, node);
+-    } else if (node.OpType() == "Reshape") {
++    } else if (UseVulkanAdjacentGlue() && node.OpType() == "Reshape") {
+       supported = IsSupportedAdjacentReshapeNode(graph, node);
+     }
+ 

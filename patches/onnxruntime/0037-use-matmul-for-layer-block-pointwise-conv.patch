@@ -1,0 +1,92 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index 790ad1c..b5a3ed4 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -1003,27 +1003,30 @@ Status ComputeHostFfnResidualBlock(const float* x,
+   return Status::OK();
+ }
+ 
+-void ComputeHostPointwiseConv1d(const float* input,
+-                                const float* weight,
+-                                float* output,
+-                                int64_t batch,
+-                                int64_t sequence_length,
+-                                int64_t input_channels,
+-                                int64_t output_channels) {
+-  for (int64_t b = 0; b < batch; ++b) {
+-    for (int64_t t = 0; t < sequence_length; ++t) {
+-      for (int64_t oc = 0; oc < output_channels; ++oc) {
+-        float sum = 0.0f;
+-        for (int64_t ic = 0; ic < input_channels; ++ic) {
+-          const size_t input_index = static_cast<size_t>(((b * sequence_length) + t) * input_channels + ic);
+-          const size_t weight_index = static_cast<size_t>((oc * input_channels + ic));
+-          sum += input[input_index] * weight[weight_index];
+-        }
+-        const size_t output_index = static_cast<size_t>(((b * sequence_length) + t) * output_channels + oc);
+-        output[output_index] = sum;
+-      }
++Status ComputeHostPointwiseConv1d(const float* input,
++                                  const float* weight,
++                                  float* output,
++                                  int64_t batch,
++                                  int64_t sequence_length,
++                                  int64_t input_channels,
++                                  int64_t output_channels,
++                                  concurrency::ThreadPool* thread_pool) {
++  std::vector<float> matmul_weight(static_cast<size_t>(input_channels * output_channels));
++  for (int64_t oc = 0; oc < output_channels; ++oc) {
++    for (int64_t ic = 0; ic < input_channels; ++ic) {
++      matmul_weight[static_cast<size_t>(ic * output_channels + oc)] =
++          weight[static_cast<size_t>(oc * input_channels + ic)];
+     }
+   }
++
++  const vulkan::VulkanMatMulShape pointwise_shape{
++      static_cast<uint32_t>(batch),
++      static_cast<uint32_t>(sequence_length),
++      static_cast<uint32_t>(output_channels),
++      static_cast<uint32_t>(input_channels),
++      {batch, sequence_length, output_channels},
++  };
++  return ComputeHostMatMul(input, matmul_weight.data(), output, pointwise_shape, thread_pool);
+ }
+ 
+ void ComputeHostDepthwiseConv1d(const float* input,
+@@ -1066,12 +1069,13 @@ Status ComputeHostConvModuleBlock(const float* norm_conv,
+                                   int64_t batch,
+                                   int64_t sequence_length,
+                                   int64_t hidden_size,
+-                                  int64_t kernel_size) {
++                                  int64_t kernel_size,
++                                  concurrency::ThreadPool* thread_pool) {
+   const int64_t rows = batch * sequence_length;
+   const int64_t pw1_channels = hidden_size * 2;
+   std::vector<float> pointwise1(static_cast<size_t>(rows * pw1_channels));
+-  ComputeHostPointwiseConv1d(norm_conv, conv_pw1_weight, pointwise1.data(), batch, sequence_length, hidden_size,
+-                             pw1_channels);
++  ORT_RETURN_IF_ERROR(ComputeHostPointwiseConv1d(
++      norm_conv, conv_pw1_weight, pointwise1.data(), batch, sequence_length, hidden_size, pw1_channels, thread_pool));
+ 
+   std::vector<float> masked_glu(static_cast<size_t>(rows * hidden_size));
+   for (int64_t b = 0; b < batch; ++b) {
+@@ -1097,8 +1101,9 @@ Status ComputeHostConvModuleBlock(const float* norm_conv,
+   }
+ 
+   std::vector<float> pointwise2(static_cast<size_t>(rows * hidden_size));
+-  ComputeHostPointwiseConv1d(activated.data(), conv_pw2_weight, pointwise2.data(), batch, sequence_length,
+-                             hidden_size, hidden_size);
++  ORT_RETURN_IF_ERROR(ComputeHostPointwiseConv1d(
++      activated.data(), conv_pw2_weight, pointwise2.data(), batch, sequence_length, hidden_size, hidden_size,
++      thread_pool));
+ 
+   for (size_t i = 0; i < pointwise2.size(); ++i) {
+     residual_output[i] = attention_residual[i] + pointwise2[i];
+@@ -1174,7 +1179,7 @@ Status ComputeHostEncoderLayerBlock(const float* x,
+   const auto conv_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostConvModuleBlock(
+       norm_conv.data(), attention_residual.data(), conv_mask, conv_pw1_weight, conv_dw_weight, conv_dw_bias,
+-      conv_pw2_weight, conv_residual.data(), batch, sequence_length, hidden_size, conv_kernel_size));
++      conv_pw2_weight, conv_residual.data(), batch, sequence_length, hidden_size, conv_kernel_size, thread_pool));
+   AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/Conv", tensor_elements, tensor_bytes, tensor_bytes,
+                               PhaseMicros(conv_start, PhaseClock::now()));
+ 

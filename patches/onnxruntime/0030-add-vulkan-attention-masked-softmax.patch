@@ -1,0 +1,916 @@
+diff --git a/onnxruntime/core/graph/contrib_ops/contrib_defs.cc b/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
+index 380552ff52..0b8e220741 100644
+--- a/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
++++ b/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
+@@ -2364,6 +2364,19 @@ ONNX_MS_OPERATOR_SET_SCHEMA(VulkanResidualAddLayerNorm, 1,
+                                   propagateShapeFromInputToOutput(ctx, 0, 0);
+                                 }));
+ 
++ONNX_MS_OPERATOR_SET_SCHEMA(VulkanAttentionMaskedSoftmax, 1,
++                            OpSchema()
++                                .Input(0, "Scores", "Attention score tensor before masking/softmax", "T")
++                                .Input(1, "Mask", "Broadcastable bool mask tensor", "mask")
++                                .Output(0, "Y", "Masked softmax output with axis=-1 and masked zeros", "T")
++                                .TypeConstraint("T", {"tensor(float)"}, "Constrain scores and output to fp32 tensors.")
++                                .TypeConstraint("mask", {"tensor(bool)"}, "Constrain mask input to bool tensors.")
++                                .SetDoc("Audited fused attention score masking plus Softmax(axis=-1) for narrow Parakeet encoder patterns.")
++                                .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
++                                  propagateElemTypeFromInputToOutput(ctx, 0, 0);
++                                  propagateShapeFromInputToOutput(ctx, 0, 0);
++                                }));
++
+ ONNX_MS_OPERATOR_SET_SCHEMA(FusedMatMulActivation, 1,
+                             OpSchema()
+                                 .Input(0, "A", "N-dimensional matrix A", "T")
+diff --git a/onnxruntime/core/graph/contrib_ops/ms_opset.h b/onnxruntime/core/graph/contrib_ops/ms_opset.h
+index f25fcd4116..66e3b77cbb 100644
+--- a/onnxruntime/core/graph/contrib_ops/ms_opset.h
++++ b/onnxruntime/core/graph/contrib_ops/ms_opset.h
+@@ -73,6 +73,7 @@ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedMul
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedSiluKeepMatMul);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionAttentionMatMul);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanResidualAddLayerNorm);
++class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanAttentionMaskedSoftmax);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu);
+@@ -191,6 +192,7 @@ class OpSet_Microsoft_ver1 {
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedSiluKeepMatMul)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionAttentionMatMul)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanResidualAddLayerNorm)>());
++    fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanAttentionMaskedSoftmax)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu)>());
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+index d74fb92686..c6178f9238 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -49,6 +49,10 @@ bool IsInt64TensorInput(const Node& node, size_t input_index) {
+   return IsTensorInputType(node, input_index, ONNX_NAMESPACE::TensorProto_DataType_INT64);
+ }
+ 
++bool IsBoolTensorInput(const Node& node, size_t input_index) {
++  return IsTensorInputType(node, input_index, ONNX_NAMESPACE::TensorProto_DataType_BOOL);
++}
++
+ bool IsFloatTensorInputOrInitializer(const GraphViewer& graph, const Node& node, size_t input_index) {
+   if (IsFloatTensorInput(node, input_index)) {
+     return true;
+@@ -159,6 +163,11 @@ bool IsSupportedResidualAddLayerNormNode(const Node& node) {
+          IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
+ }
+ 
++bool IsSupportedAttentionMaskedSoftmaxNode(const Node& node) {
++  return node.Domain() == kMSDomain && node.OpType() == "VulkanAttentionMaskedSoftmax" &&
++         IsFloatTensorInput(node, 0) && IsBoolTensorInput(node, 1);
++}
++
+ void ProbeVulkanRuntime() {
+   void* vulkan_library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+   ORT_ENFORCE(vulkan_library != nullptr, "VulkanExecutionProvider failed to load libvulkan.so.1: ", dlerror());
+@@ -250,6 +259,11 @@ bool IsSupportedResidualAddLayerNormNode(const Node& node) {
+          IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
+ }
+ 
++bool IsSupportedAttentionMaskedSoftmaxNode(const Node& node) {
++  return node.Domain() == kMSDomain && node.OpType() == "VulkanAttentionMaskedSoftmax" &&
++         IsFloatTensorInput(node, 0) && IsBoolTensorInput(node, 1);
++}
++
+ void ProbeVulkanRuntime() {
+   ORT_THROW("VulkanExecutionProvider skeleton currently supports Linux Vulkan runtime probing only");
+ }
+@@ -300,7 +314,8 @@ std::vector<std::unique_ptr<ComputeCapability>> VulkanExecutionProvider::GetCapa
+       supported = IsSupportedAdjacentReshapeNode(graph, node);
+     } else if (IsSupportedProjectionFusedElementwiseNode(node) ||
+                IsSupportedProjectionAttentionMatMulNode(node) ||
+-               IsSupportedResidualAddLayerNormNode(node)) {
++               IsSupportedResidualAddLayerNormNode(node) ||
++               IsSupportedAttentionMaskedSoftmaxNode(node)) {
+       supported = true;
+     }
+ 
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index b86feb6421..68ebad7bd2 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -3,6 +3,7 @@
+ 
+ #include "core/providers/vulkan/vulkan_kernel_registry.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
+@@ -404,6 +405,99 @@ Status ComputeHostResidualAddLayerNorm(const float* x,
+   return Status::OK();
+ }
+ 
++Status ValidateRightAlignedBroadcast(const TensorShape& input_shape, const TensorShape& mask_shape) {
++  ORT_RETURN_IF_NOT(mask_shape.NumDimensions() <= input_shape.NumDimensions(),
++                    "VulkanAttentionMaskedSoftmax mask rank must be <= score rank");
++  const size_t rank = input_shape.NumDimensions();
++  const size_t mask_rank = mask_shape.NumDimensions();
++  for (size_t i = 0; i < mask_rank; ++i) {
++    const int64_t input_dim = input_shape[rank - mask_rank + i];
++    const int64_t mask_dim = mask_shape[i];
++    ORT_RETURN_IF_NOT(mask_dim == 1 || mask_dim == input_dim,
++                      "VulkanAttentionMaskedSoftmax mask is not right-aligned broadcastable to the score shape");
++  }
++  return Status::OK();
++}
++
++std::vector<int64_t> ComputeContiguousStrides(const TensorShape& shape) {
++  const size_t rank = shape.NumDimensions();
++  std::vector<int64_t> strides(rank, 1);
++  int64_t running = 1;
++  for (size_t i = rank; i-- > 0;) {
++    strides[i] = running;
++    running *= shape[i];
++  }
++  return strides;
++}
++
++size_t BroadcastMaskIndex(size_t flat_index,
++                          const TensorShape& output_shape,
++                          const TensorShape& mask_shape,
++                          const std::vector<int64_t>& output_strides,
++                          const std::vector<int64_t>& mask_strides) {
++  const size_t rank = output_shape.NumDimensions();
++  const size_t mask_rank = mask_shape.NumDimensions();
++  size_t mask_index = 0;
++  for (size_t i = 0; i < rank; ++i) {
++    const int64_t stride = output_strides[i];
++    const int64_t coord = stride == 0 ? 0 : static_cast<int64_t>(flat_index / static_cast<size_t>(stride));
++    flat_index = stride == 0 ? flat_index : flat_index % static_cast<size_t>(stride);
++    if (i + mask_rank < rank) {
++      continue;
++    }
++    const size_t mask_dim_index = i - (rank - mask_rank);
++    const int64_t mask_coord = mask_shape[mask_dim_index] == 1 ? 0 : coord;
++    mask_index += static_cast<size_t>(mask_coord * mask_strides[mask_dim_index]);
++  }
++  return mask_index;
++}
++
++Status ComputeHostAttentionMaskedSoftmax(const float* scores,
++                                         const bool* mask,
++                                         float* y,
++                                         const TensorShape& scores_shape,
++                                         const TensorShape& mask_shape) {
++  ORT_RETURN_IF_NOT(scores_shape.NumDimensions() >= 1,
++                    "VulkanAttentionMaskedSoftmax requires rank >= 1 score input");
++  ORT_RETURN_IF_ERROR(ValidateRightAlignedBroadcast(scores_shape, mask_shape));
++
++  const int64_t inner = scores_shape[scores_shape.NumDimensions() - 1];
++  ORT_RETURN_IF_NOT(inner > 0, "VulkanAttentionMaskedSoftmax requires positive last dimension");
++  const int64_t total = scores_shape.Size();
++  ORT_RETURN_IF_NOT(total % inner == 0, "VulkanAttentionMaskedSoftmax expects integral softmax rows");
++  const int64_t outer = total / inner;
++  const auto output_strides = ComputeContiguousStrides(scores_shape);
++  const auto mask_strides = ComputeContiguousStrides(mask_shape);
++
++  for (int64_t row = 0; row < outer; ++row) {
++    const size_t row_base = static_cast<size_t>(row * inner);
++    float max_value = -std::numeric_limits<float>::infinity();
++    for (int64_t col = 0; col < inner; ++col) {
++      const size_t flat_index = row_base + static_cast<size_t>(col);
++      const bool masked = mask[BroadcastMaskIndex(flat_index, scores_shape, mask_shape, output_strides, mask_strides)];
++      const float value = masked ? -10000.0f : scores[flat_index];
++      max_value = std::max(max_value, value);
++    }
++
++    float sum = 0.0f;
++    for (int64_t col = 0; col < inner; ++col) {
++      const size_t flat_index = row_base + static_cast<size_t>(col);
++      const bool masked = mask[BroadcastMaskIndex(flat_index, scores_shape, mask_shape, output_strides, mask_strides)];
++      const float value = masked ? -10000.0f : scores[flat_index];
++      sum += std::exp(value - max_value);
++    }
++
++    for (int64_t col = 0; col < inner; ++col) {
++      const size_t flat_index = row_base + static_cast<size_t>(col);
++      const bool masked = mask[BroadcastMaskIndex(flat_index, scores_shape, mask_shape, output_strides, mask_strides)];
++      const float value = masked ? -10000.0f : scores[flat_index];
++      const float prob = std::exp(value - max_value) / sum;
++      y[flat_index] = masked ? 0.0f : prob;
++    }
++  }
++  return Status::OK();
++}
++
+ Status ComputeHostProjectionAttentionMatMul(const float* lhs,
+                                             const float* projection,
+                                             float* y,
+@@ -998,6 +1092,89 @@ class VulkanResidualAddLayerNorm final : public OpKernel {
+   float epsilon_ = 1e-5f;
+ };
+ 
++class VulkanAttentionMaskedSoftmax final : public OpKernel {
++ public:
++  explicit VulkanAttentionMaskedSoftmax(const OpKernelInfo& info) : OpKernel(info) {}
++
++  Status Compute(OpKernelContext* ctx) const override {
++    const auto* scores = ctx->Input<Tensor>(0);
++    const auto* mask = ctx->Input<Tensor>(1);
++    ORT_RETURN_IF_NOT(scores != nullptr && mask != nullptr,
++                      "VulkanAttentionMaskedSoftmax requires score and mask inputs");
++
++    Tensor* y = ctx->Output(0, TensorShape(scores->Shape()));
++    if (y->Shape().Size() == 0) {
++      return Status::OK();
++    }
++
++    const auto& input_shape = scores->Shape();
++    ORT_RETURN_IF_NOT(input_shape.NumDimensions() >= 1,
++                      "VulkanAttentionMaskedSoftmax requires rank >= 1 score input");
++    const int64_t cols = input_shape[input_shape.NumDimensions() - 1];
++    ORT_RETURN_IF_NOT(cols > 0, "VulkanAttentionMaskedSoftmax requires positive last dimension");
++    ORT_RETURN_IF_NOT(input_shape.Size() % cols == 0,
++                      "VulkanAttentionMaskedSoftmax expects integral softmax rows");
++    const int64_t rows = input_shape.Size() / cols;
++    const int64_t mask_elements = mask->Shape().Size();
++    const bool device_supported = FitsUint32(rows) && FitsUint32(cols) && FitsUint32(mask_elements) &&
++                                  (mask_elements == 1 || mask_elements == cols || mask_elements == input_shape.Size());
++
++    const auto& input_defs = Node().InputDefs();
++    const auto& output_defs = Node().OutputDefs();
++    const std::string* scores_name = TensorArgName(input_defs, 0);
++    const std::string* output_name = TensorArgName(output_defs, 0);
++    const std::string empty_name;
++    const std::string scores_tensor_name = scores_name != nullptr ? *scores_name : empty_name;
++    const std::string output_tensor_name = output_name != nullptr ? *output_name : empty_name;
++
++    const auto* mask_data = mask->Data<bool>();
++    float* y_data = y->MutableData<float>();
++    if (device_supported) {
++      auto resident_scores_entry = LookupVulkanMatMulResidency(scores_tensor_name, input_shape.Size());
++      std::optional<vulkan::VulkanMatMulRuntime::InputBufferInfo> resident_scores;
++      if (resident_scores_entry.has_value()) {
++        resident_scores = ToMatMulInputBufferInfo(*resident_scores_entry);
++      }
++
++      const bool materialize_output = !AllDirectDataConsumersAreVulkan(Node());
++      vulkan::VulkanMatMulRuntime::OutputBufferInfo output_info{};
++      std::lock_guard<std::mutex> lock(runtime_mutex_);
++      if (!runtime_) {
++        ORT_RETURN_IF_ERROR(vulkan::VulkanMatMulRuntime::Create(runtime_));
++      }
++      ORT_RETURN_IF_ERROR(runtime_->ComputeAttentionMaskedSoftmax(
++          scores->Data<float>(), mask_data, y_data,
++          vulkan::VulkanMatMulRuntime::VulkanAttentionMaskedSoftmaxShape{
++              static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), static_cast<uint32_t>(mask_elements)},
++          materialize_output, output_info, resident_scores.has_value() ? &*resident_scores : nullptr));
++
++      if (HasDirectOutputConsumerOnVulkan(Node())) {
++        UpdateVulkanMatMulResidency(output_tensor_name, output_info);
++      } else {
++        ClearVulkanMatMulResidency(output_tensor_name);
++      }
++      AppendVulkanResidencyTrace("VulkanAttentionMaskedSoftmax", scores->Data<float>(), nullptr, y_data,
++                                 scores->Shape().Size(), mask->Shape().Size(), y->Shape().Size(), false,
++                                 materialize_output);
++      return Status::OK();
++    }
++
++    const float* scores_data = nullptr;
++    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
++        scores_tensor_name, scores->Data<float>(), scores->Shape().Size(), scores_data));
++    ORT_RETURN_IF_ERROR(ComputeHostAttentionMaskedSoftmax(
++        scores_data, mask_data, y_data, scores->Shape(), mask->Shape()));
++    ClearVulkanMatMulResidency(output_tensor_name);
++    AppendVulkanResidencyTrace("VulkanAttentionMaskedSoftmax", scores_data, nullptr, y->Data<float>(),
++                               scores->Shape().Size(), mask->Shape().Size(), y->Shape().Size(), true, false);
++    return Status::OK();
++  }
++
++ private:
++  mutable std::mutex runtime_mutex_;
++  mutable std::unique_ptr<vulkan::VulkanMatMulRuntime> runtime_;
++};
++
+ class VulkanReshape final : public OpKernel {
+  public:
+   explicit VulkanReshape(const OpKernelInfo& info) : OpKernel(info),
+@@ -1131,6 +1308,16 @@ ONNX_OPERATOR_KERNEL_EX(
+     KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
+     VulkanResidualAddLayerNorm);
+ 
++ONNX_OPERATOR_KERNEL_EX(
++    VulkanAttentionMaskedSoftmax,
++    kMSDomain,
++    1,
++    kVulkanExecutionProvider,
++    KernelDefBuilder()
++        .TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
++        .TypeConstraint("mask", DataTypeImpl::GetTensorType<bool>()),
++    VulkanAttentionMaskedSoftmax);
++
+ namespace vulkan {
+ 
+ std::shared_ptr<KernelRegistry> GetVulkanKernelRegistry() {
+@@ -1153,6 +1340,8 @@ std::shared_ptr<KernelRegistry> GetVulkanKernelRegistry() {
+                                                             VulkanProjectionAttentionMatMul)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
+                                                             VulkanResidualAddLayerNorm)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
++                                                            VulkanAttentionMaskedSoftmax)>,
+   };
+ 
+   for (auto& function_table_entry : function_table) {
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+index 709648334d..396a20a811 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+@@ -28,6 +28,7 @@ namespace {
+ 
+ constexpr uint32_t kLocalSizeX = 16;
+ constexpr uint32_t kLocalSizeY = 16;
++constexpr uint32_t kMaskedSoftmaxLocalSizeX = 64;
+ 
+ static constexpr uint32_t kMatMulSpirv[] = {
+     0x07230203u, 0x00010000u, 0x0008000bu, 0x0000017fu, 0x00000000u, 0x00020011u,
+@@ -406,6 +407,7 @@ static constexpr uint32_t kMatMulSpirv[] = {
+ };
+ 
+ #include "core/providers/vulkan/vulkan_attention_layout_matmul_spirv.inc"
++#include "core/providers/vulkan/vulkan_attention_masked_softmax_spirv.inc"
+ 
+ struct MatMulPushConstants {
+   uint32_t m;
+@@ -424,6 +426,12 @@ struct AttentionLayoutPushConstants {
+   uint32_t perm_kind;
+ };
+ 
++struct AttentionMaskedSoftmaxPushConstants {
++  uint32_t rows;
++  uint32_t cols;
++  uint32_t mask_elements;
++};
++
+ uint32_t DivRoundUp(uint32_t value, uint32_t divisor) {
+   return (value + divisor - 1) / divisor;
+ }
+@@ -604,10 +612,17 @@ VulkanMatMulRuntime::~VulkanMatMulRuntime() {
+     }
+     ReleaseHostBuffer(a_buffer_);
+     ReleaseHostBuffer(b_buffer_);
++    ReleaseHostBuffer(mask_buffer_);
+     ReleaseHostBuffer(y_buffer_);
+     if (command_pool_ != VK_NULL_HANDLE) {
+       vkDestroyCommandPool(device_, command_pool_, nullptr);
+     }
++    if (masked_softmax_pipeline_ != VK_NULL_HANDLE) {
++      vkDestroyPipeline(device_, masked_softmax_pipeline_, nullptr);
++    }
++    if (masked_softmax_shader_module_ != VK_NULL_HANDLE) {
++      vkDestroyShaderModule(device_, masked_softmax_shader_module_, nullptr);
++    }
+     if (attention_pipeline_ != VK_NULL_HANDLE) {
+       vkDestroyPipeline(device_, attention_pipeline_, nullptr);
+     }
+@@ -704,9 +719,13 @@ Status VulkanMatMulRuntime::CreatePipelineObjects() {
+   VkPushConstantRange push_constant_range{};
+   push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+   push_constant_range.offset = 0;
+-  push_constant_range.size = sizeof(MatMulPushConstants) > sizeof(AttentionLayoutPushConstants)
+-                                 ? sizeof(MatMulPushConstants)
+-                                 : sizeof(AttentionLayoutPushConstants);
++  push_constant_range.size = sizeof(MatMulPushConstants);
++  if (push_constant_range.size < sizeof(AttentionLayoutPushConstants)) {
++    push_constant_range.size = sizeof(AttentionLayoutPushConstants);
++  }
++  if (push_constant_range.size < sizeof(AttentionMaskedSoftmaxPushConstants)) {
++    push_constant_range.size = sizeof(AttentionMaskedSoftmaxPushConstants);
++  }
+ 
+   VkPipelineLayoutCreateInfo pipeline_layout_info{};
+   pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+@@ -758,6 +777,28 @@ Status VulkanMatMulRuntime::CreatePipelineObjects() {
+       vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &attention_pipeline_info, nullptr, &attention_pipeline_),
+       "VulkanProjectionAttentionMatMul failed to create compute pipeline");
+ 
++  VkShaderModuleCreateInfo masked_softmax_shader_module_info{};
++  masked_softmax_shader_module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
++  masked_softmax_shader_module_info.codeSize = sizeof(kAttentionMaskedSoftmaxSpirv);
++  masked_softmax_shader_module_info.pCode = kAttentionMaskedSoftmaxSpirv;
++  ORT_RETURN_IF_VK_ERROR(vkCreateShaderModule(device_, &masked_softmax_shader_module_info, nullptr,
++                                              &masked_softmax_shader_module_),
++                         "VulkanAttentionMaskedSoftmax failed to create shader module");
++
++  VkPipelineShaderStageCreateInfo masked_softmax_shader_stage{};
++  masked_softmax_shader_stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++  masked_softmax_shader_stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++  masked_softmax_shader_stage.module = masked_softmax_shader_module_;
++  masked_softmax_shader_stage.pName = "main";
++
++  VkComputePipelineCreateInfo masked_softmax_pipeline_info{};
++  masked_softmax_pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
++  masked_softmax_pipeline_info.stage = masked_softmax_shader_stage;
++  masked_softmax_pipeline_info.layout = pipeline_layout_;
++  ORT_RETURN_IF_VK_ERROR(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &masked_softmax_pipeline_info,
++                                                  nullptr, &masked_softmax_pipeline_),
++                         "VulkanAttentionMaskedSoftmax failed to create compute pipeline");
++
+   return Status::OK();
+ }
+ 
+@@ -1144,5 +1185,147 @@ Status VulkanMatMulRuntime::ComputeAttentionLayout(const float* lhs,
+   return status;
+ }
+ 
++Status VulkanMatMulRuntime::ComputeAttentionMaskedSoftmax(const float* scores,
++                                                          const bool* mask,
++                                                          float* y,
++                                                          const VulkanAttentionMaskedSoftmaxShape& shape,
++                                                          bool materialize_output,
++                                                          OutputBufferInfo& output_info,
++                                                          const InputBufferInfo* resident_scores) const {
++  if ((scores == nullptr && resident_scores == nullptr) || mask == nullptr || y == nullptr) {
++    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
++                           "VulkanAttentionMaskedSoftmax runtime received null tensor data");
++  }
++
++  const VkDeviceSize scores_size = static_cast<VkDeviceSize>(shape.rows) * shape.cols * sizeof(float);
++  const VkDeviceSize mask_size = static_cast<VkDeviceSize>(shape.mask_elements) * sizeof(uint32_t);
++  const VkDeviceSize y_size = static_cast<VkDeviceSize>(shape.rows) * shape.cols * sizeof(float);
++
++  output_info = {VK_NULL_HANDLE, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, false};
++
++  const bool use_resident_scores = resident_scores != nullptr && resident_scores->buffer != VK_NULL_HANDLE &&
++                                   resident_scores->size >= scores_size;
++
++  const auto total_start = PhaseClock::now();
++  if (!use_resident_scores) {
++    ORT_RETURN_IF_ERROR(EnsureHostBuffer(scores_size, a_buffer_));
++  }
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(mask_size, mask_buffer_));
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_));
++  const auto buffer_done = PhaseClock::now();
++
++  const auto lhs_upload_start = PhaseClock::now();
++  if (!use_resident_scores) {
++    ORT_RETURN_IF_ERROR(CopyToBuffer(scores, scores_size, a_buffer_.mapped));
++  }
++  const auto lhs_upload_done = PhaseClock::now();
++
++  std::vector<uint32_t> mask_words(shape.mask_elements);
++  for (uint32_t i = 0; i < shape.mask_elements; ++i) {
++    mask_words[i] = mask[i] ? 1u : 0u;
++  }
++  const auto rhs_upload_start = PhaseClock::now();
++  ORT_RETURN_IF_ERROR(CopyToBuffer(mask_words.data(), mask_size, mask_buffer_.mapped));
++  const auto rhs_upload_done = PhaseClock::now();
++  const auto upload_done = PhaseClock::now();
++
++  ORT_RETURN_IF_ERROR(EnsureDescriptorSet());
++  ORT_RETURN_IF_ERROR(EnsureCommandResources());
++  ORT_RETURN_IF_VK_ERROR(vkResetCommandBuffer(command_buffer_, 0),
++                         "Vulkan MatMul failed to reset command buffer");
++  ORT_RETURN_IF_VK_ERROR(vkResetFences(device_, 1, &fence_), "Vulkan MatMul failed to reset fence");
++
++  PhaseTimePoint setup_done{};
++  PhaseTimePoint submit_wait_done{};
++  PhaseTimePoint download_done{};
++  Status status = [&]() -> Status {
++    std::array<VkDescriptorBufferInfo, 3> buffer_infos{{
++        {use_resident_scores ? resident_scores->buffer : a_buffer_.buffer, 0, scores_size},
++        {mask_buffer_.buffer, 0, mask_size},
++        {y_buffer_.buffer, 0, y_size},
++    }};
++    std::array<VkWriteDescriptorSet, 3> writes{};
++    for (uint32_t i = 0; i < writes.size(); ++i) {
++      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++      writes[i].dstSet = descriptor_set_;
++      writes[i].dstBinding = i;
++      writes[i].descriptorCount = 1;
++      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++      writes[i].pBufferInfo = &buffer_infos[i];
++    }
++    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
++
++    VkCommandBufferBeginInfo begin_info{};
++    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    ORT_RETURN_IF_VK_ERROR(vkBeginCommandBuffer(command_buffer_, &begin_info),
++                           "Vulkan MatMul failed to begin command buffer");
++
++    vkCmdBindPipeline(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, masked_softmax_pipeline_);
++    vkCmdBindDescriptorSets(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1,
++                            &descriptor_set_, 0, nullptr);
++    const AttentionMaskedSoftmaxPushConstants push_constants{shape.rows, shape.cols, shape.mask_elements};
++    vkCmdPushConstants(command_buffer_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                       sizeof(push_constants), &push_constants);
++    vkCmdDispatch(command_buffer_, DivRoundUp(shape.rows, kMaskedSoftmaxLocalSizeX), 1, 1);
++
++    VkBufferMemoryBarrier barrier{};
++    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++    barrier.dstAccessMask = materialize_output ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
++    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.buffer = y_buffer_.buffer;
++    barrier.offset = 0;
++    barrier.size = y_size;
++    vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                         materialize_output ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                         0, 0, nullptr, 1, &barrier, 0, nullptr);
++
++    ORT_RETURN_IF_VK_ERROR(vkEndCommandBuffer(command_buffer_), "Vulkan MatMul failed to end command buffer");
++    setup_done = PhaseClock::now();
++
++    VkSubmitInfo submit_info{};
++    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++    submit_info.commandBufferCount = 1;
++    submit_info.pCommandBuffers = &command_buffer_;
++    ORT_RETURN_IF_VK_ERROR(vkQueueSubmit(queue_, 1, &submit_info, fence_),
++                           "Vulkan MatMul failed to submit command buffer");
++    if (materialize_output) {
++      ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence_, VK_TRUE, std::numeric_limits<uint64_t>::max()),
++                             "Vulkan MatMul failed while waiting for compute completion");
++    }
++    submit_wait_done = PhaseClock::now();
++
++    if (materialize_output) {
++      ORT_RETURN_IF_ERROR(CopyFromBuffer(y_buffer_.mapped, y_size, y));
++    }
++    download_done = PhaseClock::now();
++    return Status::OK();
++  }();
++
++  if (status.IsOK()) {
++    output_info = {y_buffer_.buffer, y_buffer_.mapped, y_size, device_, fence_, !materialize_output};
++    const VkDeviceSize lhs_upload_bytes = use_resident_scores ? 0 : scores_size;
++    AppendVulkanPhaseTiming("VulkanAttentionMaskedSoftmax",
++                            shape.rows * shape.cols,
++                            lhs_upload_bytes + mask_size,
++                            y_size,
++                            scores_size,
++                            mask_size,
++                            mask_size,
++                            PhaseMicros(total_start, buffer_done),
++                            PhaseMicros(buffer_done, upload_done),
++                            PhaseMicros(lhs_upload_start, lhs_upload_done),
++                            PhaseMicros(rhs_upload_start, rhs_upload_done),
++                            PhaseMicros(upload_done, setup_done),
++                            PhaseMicros(setup_done, submit_wait_done),
++                            PhaseMicros(submit_wait_done, download_done),
++                            PhaseMicros(total_start, download_done),
++                            false);
++  }
++  return status;
++}
++
+ }  // namespace vulkan
+ }  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+index a8fcdf3fd4..8db1477214 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+@@ -44,6 +44,12 @@ class VulkanMatMulRuntime final {
+     uint32_t perm_kind;
+   };
+ 
++  struct VulkanAttentionMaskedSoftmaxShape {
++    uint32_t rows;
++    uint32_t cols;
++    uint32_t mask_elements;
++  };
++
+   static Status Create(std::unique_ptr<VulkanMatMulRuntime>& runtime);
+ 
+   VulkanMatMulRuntime(const VulkanMatMulRuntime&) = delete;
+@@ -65,6 +71,13 @@ class VulkanMatMulRuntime final {
+                                 OutputBufferInfo& output_info,
+                                 const InputBufferInfo* resident_lhs = nullptr,
+                                 const InputBufferInfo* resident_source = nullptr) const;
++  Status ComputeAttentionMaskedSoftmax(const float* scores,
++                                       const bool* mask,
++                                       float* y,
++                                       const VulkanAttentionMaskedSoftmaxShape& shape,
++                                       bool materialize_output,
++                                       OutputBufferInfo& output_info,
++                                       const InputBufferInfo* resident_scores = nullptr) const;
+ 
+  private:
+   VulkanMatMulRuntime() = default;
+@@ -98,10 +111,13 @@ class VulkanMatMulRuntime final {
+   VkPipeline pipeline_ = VK_NULL_HANDLE;
+   VkShaderModule attention_shader_module_ = VK_NULL_HANDLE;
+   VkPipeline attention_pipeline_ = VK_NULL_HANDLE;
++  VkShaderModule masked_softmax_shader_module_ = VK_NULL_HANDLE;
++  VkPipeline masked_softmax_pipeline_ = VK_NULL_HANDLE;
+   VkCommandPool command_pool_ = VK_NULL_HANDLE;
+ 
+   mutable CachedHostBuffer a_buffer_;
+   mutable CachedHostBuffer b_buffer_;
++  mutable CachedHostBuffer mask_buffer_;
+   mutable const float* cached_b_ptr_ = nullptr;
+   mutable VkDeviceSize cached_b_size_ = 0;
+   mutable CachedHostBuffer y_buffer_;
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_attention_masked_softmax.comp b/onnxruntime/core/providers/vulkan/vulkan_attention_masked_softmax.comp
+new file mode 100644
+index 0000000000..1323a36edf
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_attention_masked_softmax.comp
+@@ -0,0 +1,61 @@
++#version 450
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0, std430) readonly buffer ScoresStorage {
++  float scores[];
++} scores_buf;
++
++layout(binding = 1, std430) readonly buffer MaskStorage {
++  uint mask[];
++} mask_buf;
++
++layout(binding = 2, std430) buffer YStorage {
++  float y[];
++} y_buf;
++
++layout(push_constant) uniform AttentionMaskedSoftmaxParams {
++  uint rows;
++  uint cols;
++  uint mask_elements;
++} params;
++
++uint mask_index(uint row, uint col) {
++  if (params.mask_elements == 1u) {
++    return 0u;
++  }
++  if (params.mask_elements == params.cols) {
++    return col;
++  }
++  return row * params.cols + col;
++}
++
++void main() {
++  uint row = gl_GlobalInvocationID.x;
++  if (row >= params.rows) {
++    return;
++  }
++
++  float max_value = -3.402823466e+38;
++  for (uint col = 0u; col < params.cols; ++col) {
++    uint flat_index = row * params.cols + col;
++    bool masked = mask_buf.mask[mask_index(row, col)] != 0u;
++    float value = masked ? -10000.0 : scores_buf.scores[flat_index];
++    max_value = max(max_value, value);
++  }
++
++  float sum = 0.0;
++  for (uint col = 0u; col < params.cols; ++col) {
++    uint flat_index = row * params.cols + col;
++    bool masked = mask_buf.mask[mask_index(row, col)] != 0u;
++    float value = masked ? -10000.0 : scores_buf.scores[flat_index];
++    sum += exp(value - max_value);
++  }
++
++  for (uint col = 0u; col < params.cols; ++col) {
++    uint flat_index = row * params.cols + col;
++    bool masked = mask_buf.mask[mask_index(row, col)] != 0u;
++    float value = masked ? -10000.0 : scores_buf.scores[flat_index];
++    float prob = exp(value - max_value) / sum;
++    y_buf.y[flat_index] = masked ? 0.0 : prob;
++  }
++}
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_attention_masked_softmax_spirv.inc b/onnxruntime/core/providers/vulkan/vulkan_attention_masked_softmax_spirv.inc
+new file mode 100644
+index 0000000000..6e48638298
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_attention_masked_softmax_spirv.inc
+@@ -0,0 +1,232 @@
++static constexpr uint32_t kAttentionMaskedSoftmaxSpirv[] = {
++    0x07230203u, 0x00010000u, 0x0008000bu, 0x000000dcu, 0x00000000u, 0x00020011u,
++    0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
++    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u,
++    0x00000004u, 0x6e69616du, 0x00000000u, 0x00000031u, 0x00060010u, 0x00000004u,
++    0x00000011u, 0x00000040u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u,
++    0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00070005u,
++    0x0000000bu, 0x6b73616du, 0x646e695fu, 0x75287865u, 0x31753b31u, 0x0000003bu,
++    0x00030005u, 0x00000009u, 0x00776f72u, 0x00030005u, 0x0000000au, 0x006c6f63u,
++    0x000a0005u, 0x0000000du, 0x65747441u, 0x6f69746eu, 0x73614d6eu, 0x5364656bu,
++    0x6d74666fu, 0x61507861u, 0x736d6172u, 0x00000000u, 0x00050006u, 0x0000000du,
++    0x00000000u, 0x73776f72u, 0x00000000u, 0x00050006u, 0x0000000du, 0x00000001u,
++    0x736c6f63u, 0x00000000u, 0x00070006u, 0x0000000du, 0x00000002u, 0x6b73616du,
++    0x656c655fu, 0x746e656du, 0x00000073u, 0x00040005u, 0x0000000fu, 0x61726170u,
++    0x0000736du, 0x00030005u, 0x0000002eu, 0x00776f72u, 0x00080005u, 0x00000031u,
++    0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u,
++    0x00050005u, 0x0000003fu, 0x5f78616du, 0x756c6176u, 0x00000065u, 0x00030005u,
++    0x00000041u, 0x006c6f63u, 0x00050005u, 0x0000004bu, 0x74616c66u, 0x646e695fu,
++    0x00007865u, 0x00040005u, 0x00000053u, 0x6b73616du, 0x00006465u, 0x00050005u,
++    0x00000055u, 0x6b73614du, 0x726f7453u, 0x00656761u, 0x00050006u, 0x00000055u,
++    0x00000000u, 0x6b73616du, 0x00000000u, 0x00050005u, 0x00000057u, 0x6b73616du,
++    0x6675625fu, 0x00000000u, 0x00040005u, 0x00000058u, 0x61726170u, 0x0000006du,
++    0x00040005u, 0x0000005au, 0x61726170u, 0x0000006du, 0x00040005u, 0x00000061u,
++    0x756c6176u, 0x00000065u, 0x00060005u, 0x00000069u, 0x726f6353u, 0x74537365u,
++    0x6761726fu, 0x00000065u, 0x00050006u, 0x00000069u, 0x00000000u, 0x726f6373u,
++    0x00007365u, 0x00050005u, 0x0000006bu, 0x726f6373u, 0x625f7365u, 0x00006675u,
++    0x00030005u, 0x00000076u, 0x006d7573u, 0x00030005u, 0x00000078u, 0x006c6f63u,
++    0x00050005u, 0x00000082u, 0x74616c66u, 0x646e695fu, 0x00007865u, 0x00040005u,
++    0x00000089u, 0x6b73616du, 0x00006465u, 0x00040005u, 0x0000008au, 0x61726170u,
++    0x0000006du, 0x00040005u, 0x0000008cu, 0x61726170u, 0x0000006du, 0x00040005u,
++    0x00000092u, 0x756c6176u, 0x00000065u, 0x00030005u, 0x000000a4u, 0x006c6f63u,
++    0x00050005u, 0x000000aeu, 0x74616c66u, 0x646e695fu, 0x00007865u, 0x00040005u,
++    0x000000b5u, 0x6b73616du, 0x00006465u, 0x00040005u, 0x000000b6u, 0x61726170u,
++    0x0000006du, 0x00040005u, 0x000000b8u, 0x61726170u, 0x0000006du, 0x00040005u,
++    0x000000beu, 0x756c6176u, 0x00000065u, 0x00040005u, 0x000000c8u, 0x626f7270u,
++    0x00000000u, 0x00050005u, 0x000000d0u, 0x6f745359u, 0x65676172u, 0x00000000u,
++    0x00040006u, 0x000000d0u, 0x00000000u, 0x00000079u, 0x00040005u, 0x000000d2u,
++    0x75625f79u, 0x00000066u, 0x00030047u, 0x0000000du, 0x00000002u, 0x00050048u,
++    0x0000000du, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x0000000du,
++    0x00000001u, 0x00000023u, 0x00000004u, 0x00050048u, 0x0000000du, 0x00000002u,
++    0x00000023u, 0x00000008u, 0x00040047u, 0x00000031u, 0x0000000bu, 0x0000001cu,
++    0x00040047u, 0x00000054u, 0x00000006u, 0x00000004u, 0x00030047u, 0x00000055u,
++    0x00000003u, 0x00040048u, 0x00000055u, 0x00000000u, 0x00000018u, 0x00050048u,
++    0x00000055u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x00000057u,
++    0x00000018u, 0x00040047u, 0x00000057u, 0x00000021u, 0x00000001u, 0x00040047u,
++    0x00000057u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000068u, 0x00000006u,
++    0x00000004u, 0x00030047u, 0x00000069u, 0x00000003u, 0x00040048u, 0x00000069u,
++    0x00000000u, 0x00000018u, 0x00050048u, 0x00000069u, 0x00000000u, 0x00000023u,
++    0x00000000u, 0x00030047u, 0x0000006bu, 0x00000018u, 0x00040047u, 0x0000006bu,
++    0x00000021u, 0x00000000u, 0x00040047u, 0x0000006bu, 0x00000022u, 0x00000000u,
++    0x00040047u, 0x000000cfu, 0x00000006u, 0x00000004u, 0x00030047u, 0x000000d0u,
++    0x00000003u, 0x00050048u, 0x000000d0u, 0x00000000u, 0x00000023u, 0x00000000u,
++    0x00040047u, 0x000000d2u, 0x00000021u, 0x00000002u, 0x00040047u, 0x000000d2u,
++    0x00000022u, 0x00000000u, 0x00040047u, 0x000000dbu, 0x0000000bu, 0x00000019u,
++    0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u,
++    0x00000006u, 0x00000020u, 0x00000000u, 0x00040020u, 0x00000007u, 0x00000007u,
++    0x00000006u, 0x00050021u, 0x00000008u, 0x00000006u, 0x00000007u, 0x00000007u,
++    0x0005001eu, 0x0000000du, 0x00000006u, 0x00000006u, 0x00000006u, 0x00040020u,
++    0x0000000eu, 0x00000009u, 0x0000000du, 0x0004003bu, 0x0000000eu, 0x0000000fu,
++    0x00000009u, 0x00040015u, 0x00000010u, 0x00000020u, 0x00000001u, 0x0004002bu,
++    0x00000010u, 0x00000011u, 0x00000002u, 0x00040020u, 0x00000012u, 0x00000009u,
++    0x00000006u, 0x0004002bu, 0x00000006u, 0x00000015u, 0x00000001u, 0x00020014u,
++    0x00000016u, 0x0004002bu, 0x00000006u, 0x0000001au, 0x00000000u, 0x0004002bu,
++    0x00000010u, 0x0000001eu, 0x00000001u, 0x00040017u, 0x0000002fu, 0x00000006u,
++    0x00000003u, 0x00040020u, 0x00000030u, 0x00000001u, 0x0000002fu, 0x0004003bu,
++    0x00000030u, 0x00000031u, 0x00000001u, 0x00040020u, 0x00000032u, 0x00000001u,
++    0x00000006u, 0x0004002bu, 0x00000010u, 0x00000036u, 0x00000000u, 0x00030016u,
++    0x0000003du, 0x00000020u, 0x00040020u, 0x0000003eu, 0x00000007u, 0x0000003du,
++    0x0004002bu, 0x0000003du, 0x00000040u, 0xff7fffffu, 0x00040020u, 0x00000052u,
++    0x00000007u, 0x00000016u, 0x0003001du, 0x00000054u, 0x00000006u, 0x0003001eu,
++    0x00000055u, 0x00000054u, 0x00040020u, 0x00000056u, 0x00000002u, 0x00000055u,
++    0x0004003bu, 0x00000056u, 0x00000057u, 0x00000002u, 0x00040020u, 0x0000005du,
++    0x00000002u, 0x00000006u, 0x0004002bu, 0x0000003du, 0x00000066u, 0xc61c4000u,
++    0x0003001du, 0x00000068u, 0x0000003du, 0x0003001eu, 0x00000069u, 0x00000068u,
++    0x00040020u, 0x0000006au, 0x00000002u, 0x00000069u, 0x0004003bu, 0x0000006au,
++    0x0000006bu, 0x00000002u, 0x00040020u, 0x0000006du, 0x00000002u, 0x0000003du,
++    0x0004002bu, 0x0000003du, 0x00000077u, 0x00000000u, 0x0003001du, 0x000000cfu,
++    0x0000003du, 0x0003001eu, 0x000000d0u, 0x000000cfu, 0x00040020u, 0x000000d1u,
++    0x00000002u, 0x000000d0u, 0x0004003bu, 0x000000d1u, 0x000000d2u, 0x00000002u,
++    0x0004002bu, 0x00000006u, 0x000000dau, 0x00000040u, 0x0006002cu, 0x0000002fu,
++    0x000000dbu, 0x000000dau, 0x00000015u, 0x00000015u, 0x00050036u, 0x00000002u,
++    0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu,
++    0x00000007u, 0x0000002eu, 0x00000007u, 0x0004003bu, 0x0000003eu, 0x0000003fu,
++    0x00000007u, 0x0004003bu, 0x00000007u, 0x00000041u, 0x00000007u, 0x0004003bu,
++    0x00000007u, 0x0000004bu, 0x00000007u, 0x0004003bu, 0x00000052u, 0x00000053u,
++    0x00000007u, 0x0004003bu, 0x00000007u, 0x00000058u, 0x00000007u, 0x0004003bu,
++    0x00000007u, 0x0000005au, 0x00000007u, 0x0004003bu, 0x0000003eu, 0x00000061u,
++    0x00000007u, 0x0004003bu, 0x0000003eu, 0x00000063u, 0x00000007u, 0x0004003bu,
++    0x0000003eu, 0x00000076u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000078u,
++    0x00000007u, 0x0004003bu, 0x00000007u, 0x00000082u, 0x00000007u, 0x0004003bu,
++    0x00000052u, 0x00000089u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000008au,
++    0x00000007u, 0x0004003bu, 0x00000007u, 0x0000008cu, 0x00000007u, 0x0004003bu,
++    0x0000003eu, 0x00000092u, 0x00000007u, 0x0004003bu, 0x0000003eu, 0x00000094u,
++    0x00000007u, 0x0004003bu, 0x00000007u, 0x000000a4u, 0x00000007u, 0x0004003bu,
++    0x00000007u, 0x000000aeu, 0x00000007u, 0x0004003bu, 0x00000052u, 0x000000b5u,
++    0x00000007u, 0x0004003bu, 0x00000007u, 0x000000b6u, 0x00000007u, 0x0004003bu,
++    0x00000007u, 0x000000b8u, 0x00000007u, 0x0004003bu, 0x0000003eu, 0x000000beu,
++    0x00000007u, 0x0004003bu, 0x0000003eu, 0x000000c0u, 0x00000007u, 0x0004003bu,
++    0x0000003eu, 0x000000c8u, 0x00000007u, 0x00050041u, 0x00000032u, 0x00000033u,
++    0x00000031u, 0x0000001au, 0x0004003du, 0x00000006u, 0x00000034u, 0x00000033u,
++    0x0003003eu, 0x0000002eu, 0x00000034u, 0x0004003du, 0x00000006u, 0x00000035u,
++    0x0000002eu, 0x00050041u, 0x00000012u, 0x00000037u, 0x0000000fu, 0x00000036u,
++    0x0004003du, 0x00000006u, 0x00000038u, 0x00000037u, 0x000500aeu, 0x00000016u,
++    0x00000039u, 0x00000035u, 0x00000038u, 0x000300f7u, 0x0000003bu, 0x00000000u,
++    0x000400fau, 0x00000039u, 0x0000003au, 0x0000003bu, 0x000200f8u, 0x0000003au,
++    0x000100fdu, 0x000200f8u, 0x0000003bu, 0x0003003eu, 0x0000003fu, 0x00000040u,
++    0x0003003eu, 0x00000041u, 0x0000001au, 0x000200f9u, 0x00000042u, 0x000200f8u,
++    0x00000042u, 0x000400f6u, 0x00000044u, 0x00000045u, 0x00000000u, 0x000200f9u,
++    0x00000046u, 0x000200f8u, 0x00000046u, 0x0004003du, 0x00000006u, 0x00000047u,
++    0x00000041u, 0x00050041u, 0x00000012u, 0x00000048u, 0x0000000fu, 0x0000001eu,
++    0x0004003du, 0x00000006u, 0x00000049u, 0x00000048u, 0x000500b0u, 0x00000016u,
++    0x0000004au, 0x00000047u, 0x00000049u, 0x000400fau, 0x0000004au, 0x00000043u,
++    0x00000044u, 0x000200f8u, 0x00000043u, 0x0004003du, 0x00000006u, 0x0000004cu,
++    0x0000002eu, 0x00050041u, 0x00000012u, 0x0000004du, 0x0000000fu, 0x0000001eu,
++    0x0004003du, 0x00000006u, 0x0000004eu, 0x0000004du, 0x00050084u, 0x00000006u,
++    0x0000004fu, 0x0000004cu, 0x0000004eu, 0x0004003du, 0x00000006u, 0x00000050u,
++    0x00000041u, 0x00050080u, 0x00000006u, 0x00000051u, 0x0000004fu, 0x00000050u,
++    0x0003003eu, 0x0000004bu, 0x00000051u, 0x0004003du, 0x00000006u, 0x00000059u,
++    0x0000002eu, 0x0003003eu, 0x00000058u, 0x00000059u, 0x0004003du, 0x00000006u,
++    0x0000005bu, 0x00000041u, 0x0003003eu, 0x0000005au, 0x0000005bu, 0x00060039u,
++    0x00000006u, 0x0000005cu, 0x0000000bu, 0x00000058u, 0x0000005au, 0x00060041u,
++    0x0000005du, 0x0000005eu, 0x00000057u, 0x00000036u, 0x0000005cu, 0x0004003du,
++    0x00000006u, 0x0000005fu, 0x0000005eu, 0x000500abu, 0x00000016u, 0x00000060u,
++    0x0000005fu, 0x0000001au, 0x0003003eu, 0x00000053u, 0x00000060u, 0x0004003du,
++    0x00000016u, 0x00000062u, 0x00000053u, 0x000300f7u, 0x00000065u, 0x00000000u,
++    0x000400fau, 0x00000062u, 0x00000064u, 0x00000067u, 0x000200f8u, 0x00000064u,
++    0x0003003eu, 0x00000063u, 0x00000066u, 0x000200f9u, 0x00000065u, 0x000200f8u,
++    0x00000067u, 0x0004003du, 0x00000006u, 0x0000006cu, 0x0000004bu, 0x00060041u,
++    0x0000006du, 0x0000006eu, 0x0000006bu, 0x00000036u, 0x0000006cu, 0x0004003du,
++    0x0000003du, 0x0000006fu, 0x0000006eu, 0x0003003eu, 0x00000063u, 0x0000006fu,
++    0x000200f9u, 0x00000065u, 0x000200f8u, 0x00000065u, 0x0004003du, 0x0000003du,
++    0x00000070u, 0x00000063u, 0x0003003eu, 0x00000061u, 0x00000070u, 0x0004003du,
++    0x0000003du, 0x00000071u, 0x0000003fu, 0x0004003du, 0x0000003du, 0x00000072u,
++    0x00000061u, 0x0007000cu, 0x0000003du, 0x00000073u, 0x00000001u, 0x00000028u,
++    0x00000071u, 0x00000072u, 0x0003003eu, 0x0000003fu, 0x00000073u, 0x000200f9u,
++    0x00000045u, 0x000200f8u, 0x00000045u, 0x0004003du, 0x00000006u, 0x00000074u,
++    0x00000041u, 0x00050080u, 0x00000006u, 0x00000075u, 0x00000074u, 0x0000001eu,
++    0x0003003eu, 0x00000041u, 0x00000075u, 0x000200f9u, 0x00000042u, 0x000200f8u,
++    0x00000044u, 0x0003003eu, 0x00000076u, 0x00000077u, 0x0003003eu, 0x00000078u,
++    0x0000001au, 0x000200f9u, 0x00000079u, 0x000200f8u, 0x00000079u, 0x000400f6u,
++    0x0000007bu, 0x0000007cu, 0x00000000u, 0x000200f9u, 0x0000007du, 0x000200f8u,
++    0x0000007du, 0x0004003du, 0x00000006u, 0x0000007eu, 0x00000078u, 0x00050041u,
++    0x00000012u, 0x0000007fu, 0x0000000fu, 0x0000001eu, 0x0004003du, 0x00000006u,
++    0x00000080u, 0x0000007fu, 0x000500b0u, 0x00000016u, 0x00000081u, 0x0000007eu,
++    0x00000080u, 0x000400fau, 0x00000081u, 0x0000007au, 0x0000007bu, 0x000200f8u,
++    0x0000007au, 0x0004003du, 0x00000006u, 0x00000083u, 0x0000002eu, 0x00050041u,
++    0x00000012u, 0x00000084u, 0x0000000fu, 0x0000001eu, 0x0004003du, 0x00000006u,
++    0x00000085u, 0x00000084u, 0x00050084u, 0x00000006u, 0x00000086u, 0x00000083u,
++    0x00000085u, 0x0004003du, 0x00000006u, 0x00000087u, 0x00000078u, 0x00050080u,
++    0x00000006u, 0x00000088u, 0x00000086u, 0x00000087u, 0x0003003eu, 0x00000082u,
++    0x00000088u, 0x0004003du, 0x00000006u, 0x0000008bu, 0x0000002eu, 0x0003003eu,
++    0x0000008au, 0x0000008bu, 0x0004003du, 0x00000006u, 0x0000008du, 0x00000078u,
++    0x0003003eu, 0x0000008cu, 0x0000008du, 0x00060039u, 0x00000006u, 0x0000008eu,
++    0x0000000bu, 0x0000008au, 0x0000008cu, 0x00060041u, 0x0000005du, 0x0000008fu,
++    0x00000057u, 0x00000036u, 0x0000008eu, 0x0004003du, 0x00000006u, 0x00000090u,
++    0x0000008fu, 0x000500abu, 0x00000016u, 0x00000091u, 0x00000090u, 0x0000001au,
++    0x0003003eu, 0x00000089u, 0x00000091u, 0x0004003du, 0x00000016u, 0x00000093u,
++    0x00000089u, 0x000300f7u, 0x00000096u, 0x00000000u, 0x000400fau, 0x00000093u,
++    0x00000095u, 0x00000097u, 0x000200f8u, 0x00000095u, 0x0003003eu, 0x00000094u,
++    0x00000066u, 0x000200f9u, 0x00000096u, 0x000200f8u, 0x00000097u, 0x0004003du,
++    0x00000006u, 0x00000098u, 0x00000082u, 0x00060041u, 0x0000006du, 0x00000099u,
++    0x0000006bu, 0x00000036u, 0x00000098u, 0x0004003du, 0x0000003du, 0x0000009au,
++    0x00000099u, 0x0003003eu, 0x00000094u, 0x0000009au, 0x000200f9u, 0x00000096u,
++    0x000200f8u, 0x00000096u, 0x0004003du, 0x0000003du, 0x0000009bu, 0x00000094u,
++    0x0003003eu, 0x00000092u, 0x0000009bu, 0x0004003du, 0x0000003du, 0x0000009cu,
++    0x00000092u, 0x0004003du, 0x0000003du, 0x0000009du, 0x0000003fu, 0x00050083u,
++    0x0000003du, 0x0000009eu, 0x0000009cu, 0x0000009du, 0x0006000cu, 0x0000003du,
++    0x0000009fu, 0x00000001u, 0x0000001bu, 0x0000009eu, 0x0004003du, 0x0000003du,
++    0x000000a0u, 0x00000076u, 0x00050081u, 0x0000003du, 0x000000a1u, 0x000000a0u,
++    0x0000009fu, 0x0003003eu, 0x00000076u, 0x000000a1u, 0x000200f9u, 0x0000007cu,
++    0x000200f8u, 0x0000007cu, 0x0004003du, 0x00000006u, 0x000000a2u, 0x00000078u,
++    0x00050080u, 0x00000006u, 0x000000a3u, 0x000000a2u, 0x0000001eu, 0x0003003eu,
++    0x00000078u, 0x000000a3u, 0x000200f9u, 0x00000079u, 0x000200f8u, 0x0000007bu,
++    0x0003003eu, 0x000000a4u, 0x0000001au, 0x000200f9u, 0x000000a5u, 0x000200f8u,
++    0x000000a5u, 0x000400f6u, 0x000000a7u, 0x000000a8u, 0x00000000u, 0x000200f9u,
++    0x000000a9u, 0x000200f8u, 0x000000a9u, 0x0004003du, 0x00000006u, 0x000000aau,
++    0x000000a4u, 0x00050041u, 0x00000012u, 0x000000abu, 0x0000000fu, 0x0000001eu,
++    0x0004003du, 0x00000006u, 0x000000acu, 0x000000abu, 0x000500b0u, 0x00000016u,
++    0x000000adu, 0x000000aau, 0x000000acu, 0x000400fau, 0x000000adu, 0x000000a6u,
++    0x000000a7u, 0x000200f8u, 0x000000a6u, 0x0004003du, 0x00000006u, 0x000000afu,
++    0x0000002eu, 0x00050041u, 0x00000012u, 0x000000b0u, 0x0000000fu, 0x0000001eu,
++    0x0004003du, 0x00000006u, 0x000000b1u, 0x000000b0u, 0x00050084u, 0x00000006u,
++    0x000000b2u, 0x000000afu, 0x000000b1u, 0x0004003du, 0x00000006u, 0x000000b3u,
++    0x000000a4u, 0x00050080u, 0x00000006u, 0x000000b4u, 0x000000b2u, 0x000000b3u,
++    0x0003003eu, 0x000000aeu, 0x000000b4u, 0x0004003du, 0x00000006u, 0x000000b7u,
++    0x0000002eu, 0x0003003eu, 0x000000b6u, 0x000000b7u, 0x0004003du, 0x00000006u,
++    0x000000b9u, 0x000000a4u, 0x0003003eu, 0x000000b8u, 0x000000b9u, 0x00060039u,
++    0x00000006u, 0x000000bau, 0x0000000bu, 0x000000b6u, 0x000000b8u, 0x00060041u,
++    0x0000005du, 0x000000bbu, 0x00000057u, 0x00000036u, 0x000000bau, 0x0004003du,
++    0x00000006u, 0x000000bcu, 0x000000bbu, 0x000500abu, 0x00000016u, 0x000000bdu,
++    0x000000bcu, 0x0000001au, 0x0003003eu, 0x000000b5u, 0x000000bdu, 0x0004003du,
++    0x00000016u, 0x000000bfu, 0x000000b5u, 0x000300f7u, 0x000000c2u, 0x00000000u,
++    0x000400fau, 0x000000bfu, 0x000000c1u, 0x000000c3u, 0x000200f8u, 0x000000c1u,
++    0x0003003eu, 0x000000c0u, 0x00000066u, 0x000200f9u, 0x000000c2u, 0x000200f8u,
++    0x000000c3u, 0x0004003du, 0x00000006u, 0x000000c4u, 0x000000aeu, 0x00060041u,
++    0x0000006du, 0x000000c5u, 0x0000006bu, 0x00000036u, 0x000000c4u, 0x0004003du,
++    0x0000003du, 0x000000c6u, 0x000000c5u, 0x0003003eu, 0x000000c0u, 0x000000c6u,
++    0x000200f9u, 0x000000c2u, 0x000200f8u, 0x000000c2u, 0x0004003du, 0x0000003du,
++    0x000000c7u, 0x000000c0u, 0x0003003eu, 0x000000beu, 0x000000c7u, 0x0004003du,
++    0x0000003du, 0x000000c9u, 0x000000beu, 0x0004003du, 0x0000003du, 0x000000cau,
++    0x0000003fu, 0x00050083u, 0x0000003du, 0x000000cbu, 0x000000c9u, 0x000000cau,
++    0x0006000cu, 0x0000003du, 0x000000ccu, 0x00000001u, 0x0000001bu, 0x000000cbu,
++    0x0004003du, 0x0000003du, 0x000000cdu, 0x00000076u, 0x00050088u, 0x0000003du,
++    0x000000ceu, 0x000000ccu, 0x000000cdu, 0x0003003eu, 0x000000c8u, 0x000000ceu,
++    0x0004003du, 0x00000006u, 0x000000d3u, 0x000000aeu, 0x0004003du, 0x00000016u,
++    0x000000d4u, 0x000000b5u, 0x0004003du, 0x0000003du, 0x000000d5u, 0x000000c8u,
++    0x000600a9u, 0x0000003du, 0x000000d6u, 0x000000d4u, 0x00000077u, 0x000000d5u,
++    0x00060041u, 0x0000006du, 0x000000d7u, 0x000000d2u, 0x00000036u, 0x000000d3u,
++    0x0003003eu, 0x000000d7u, 0x000000d6u, 0x000200f9u, 0x000000a8u, 0x000200f8u,
++    0x000000a8u, 0x0004003du, 0x00000006u, 0x000000d8u, 0x000000a4u, 0x00050080u,
++    0x00000006u, 0x000000d9u, 0x000000d8u, 0x0000001eu, 0x0003003eu, 0x000000a4u,
++    0x000000d9u, 0x000200f9u, 0x000000a5u, 0x000200f8u, 0x000000a7u, 0x000100fdu,
++    0x00010038u, 0x00050036u, 0x00000006u, 0x0000000bu, 0x00000000u, 0x00000008u,
++    0x00030037u, 0x00000007u, 0x00000009u, 0x00030037u, 0x00000007u, 0x0000000au,
++    0x000200f8u, 0x0000000cu, 0x00050041u, 0x00000012u, 0x00000013u, 0x0000000fu,
++    0x00000011u, 0x0004003du, 0x00000006u, 0x00000014u, 0x00000013u, 0x000500aau,
++    0x00000016u, 0x00000017u, 0x00000014u, 0x00000015u, 0x000300f7u, 0x00000019u,
++    0x00000000u, 0x000400fau, 0x00000017u, 0x00000018u, 0x00000019u, 0x000200f8u,
++    0x00000018u, 0x000200feu, 0x0000001au, 0x000200f8u, 0x00000019u, 0x00050041u,
++    0x00000012u, 0x0000001cu, 0x0000000fu, 0x00000011u, 0x0004003du, 0x00000006u,
++    0x0000001du, 0x0000001cu, 0x00050041u, 0x00000012u, 0x0000001fu, 0x0000000fu,
++    0x0000001eu, 0x0004003du, 0x00000006u, 0x00000020u, 0x0000001fu, 0x000500aau,
++    0x00000016u, 0x00000021u, 0x0000001du, 0x00000020u, 0x000300f7u, 0x00000023u,
++    0x00000000u, 0x000400fau, 0x00000021u, 0x00000022u, 0x00000023u, 0x000200f8u,
++    0x00000022u, 0x0004003du, 0x00000006u, 0x00000024u, 0x0000000au, 0x000200feu,
++    0x00000024u, 0x000200f8u, 0x00000023u, 0x0004003du, 0x00000006u, 0x00000026u,
++    0x00000009u, 0x00050041u, 0x00000012u, 0x00000027u, 0x0000000fu, 0x0000001eu,
++    0x0004003du, 0x00000006u, 0x00000028u, 0x00000027u, 0x00050084u, 0x00000006u,
++    0x00000029u, 0x00000026u, 0x00000028u, 0x0004003du, 0x00000006u, 0x0000002au,
++    0x0000000au, 0x00050080u, 0x00000006u, 0x0000002bu, 0x00000029u, 0x0000002au,
++    0x000200feu, 0x0000002bu, 0x00010038u,
++};

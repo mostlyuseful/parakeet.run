@@ -1,0 +1,78 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index d08c063..3a80682 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -133,6 +133,58 @@ std::unordered_map<std::string, VulkanMatMulResidencyEntry>& VulkanMatMulResiden
+   return cache;
+ }
+ 
++struct PointwiseConvWeightCacheKey {
++  const float* weight = nullptr;
++  int64_t input_channels = 0;
++  int64_t output_channels = 0;
++
++  bool operator==(const PointwiseConvWeightCacheKey& other) const {
++    return weight == other.weight && input_channels == other.input_channels && output_channels == other.output_channels;
++  }
++};
++
++struct PointwiseConvWeightCacheKeyHash {
++  size_t operator()(const PointwiseConvWeightCacheKey& key) const {
++    size_t seed = std::hash<const float*>{}(key.weight);
++    seed ^= std::hash<int64_t>{}(key.input_channels) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
++    seed ^= std::hash<int64_t>{}(key.output_channels) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
++    return seed;
++  }
++};
++
++std::mutex& PointwiseConvWeightCacheMutex() {
++  static std::mutex mutex;
++  return mutex;
++}
++
++std::unordered_map<PointwiseConvWeightCacheKey, std::vector<float>, PointwiseConvWeightCacheKeyHash>&
++PointwiseConvWeightCache() {
++  static std::unordered_map<PointwiseConvWeightCacheKey, std::vector<float>, PointwiseConvWeightCacheKeyHash> cache;
++  return cache;
++}
++
++const std::vector<float>& GetPointwiseConvMatmulWeight(const float* weight,
++                                                       int64_t input_channels,
++                                                       int64_t output_channels) {
++  const PointwiseConvWeightCacheKey key{weight, input_channels, output_channels};
++  std::lock_guard<std::mutex> lock(PointwiseConvWeightCacheMutex());
++  auto& cache = PointwiseConvWeightCache();
++  auto it = cache.find(key);
++  if (it != cache.end()) {
++    return it->second;
++  }
++
++  std::vector<float> matmul_weight(static_cast<size_t>(input_channels * output_channels));
++  for (int64_t oc = 0; oc < output_channels; ++oc) {
++    for (int64_t ic = 0; ic < input_channels; ++ic) {
++      matmul_weight[static_cast<size_t>(ic * output_channels + oc)] =
++          weight[static_cast<size_t>(oc * input_channels + ic)];
++    }
++  }
++  auto [inserted_it, _] = cache.emplace(key, std::move(matmul_weight));
++  return inserted_it->second;
++}
++
+ bool UpdateVulkanMatMulResidencyEntry(const std::string& tensor_name, const VulkanMatMulResidencyEntry& entry) {
+   if (tensor_name.empty() || entry.device_buffer == VK_NULL_HANDLE || entry.mapped_buffer == nullptr ||
+       entry.metadata.byte_count == 0) {
+@@ -1011,13 +1063,7 @@ Status ComputeHostPointwiseConv1d(const float* input,
+                                   int64_t input_channels,
+                                   int64_t output_channels,
+                                   concurrency::ThreadPool* thread_pool) {
+-  std::vector<float> matmul_weight(static_cast<size_t>(input_channels * output_channels));
+-  for (int64_t oc = 0; oc < output_channels; ++oc) {
+-    for (int64_t ic = 0; ic < input_channels; ++ic) {
+-      matmul_weight[static_cast<size_t>(ic * output_channels + oc)] =
+-          weight[static_cast<size_t>(oc * input_channels + ic)];
+-    }
+-  }
++  const auto& matmul_weight = GetPointwiseConvMatmulWeight(weight, input_channels, output_channels);
+ 
+   const vulkan::VulkanMatMulShape pointwise_shape{
+       static_cast<uint32_t>(batch),

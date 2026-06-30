@@ -1,0 +1,277 @@
+--- a/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
++++ b/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
+@@ -2329,6 +2329,25 @@
+                                   propagateElemTypeFromInputToOutput(ctx, 0, 1);
+                                 }));
+ 
++ONNX_MS_OPERATOR_SET_SCHEMA(VulkanProjectionAttentionMatMul, 1,
++                            OpSchema()
++                                .Input(0, "A", "Attention MatMul lhs tensor", "T")
++                                .Input(1, "B", "Projection MatMul output to reshape and transpose logically", "T")
++                                .Input(2, "Shape", "Rank-1 int64 reshape target for B before transpose", "shape")
++                                .Attr("perm", "Audited transpose perm applied after reshape", AttributeProto::INTS)
++                                .Output(0, "Y", "Attention MatMul output", "T")
++                                .Output(1, "TransposedShape", "Rank-1 int64 shape of the logical transposed RHS", "shape")
++                                .TypeConstraint("T", {"tensor(float)"}, "Constrain lhs, rhs, and output to fp32 tensors.")
++                                .TypeConstraint("shape", {"tensor(int64)"}, "Constrain reshape metadata tensors to int64.")
++                                .SetDoc("Audited projection Reshape + Transpose fused into the following attention MatMul.")
++                                .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
++                                  propagateElemTypeFromInputToOutput(ctx, 0, 0);
++                                  auto* shape_output = ctx.getOutputType(1)->mutable_tensor_type();
++                                  shape_output->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
++                                  auto* shape = shape_output->mutable_shape();
++                                  shape->clear_dim();
++                                  shape->add_dim()->set_dim_value(4);
++                                }));
+ 
+ ONNX_MS_OPERATOR_SET_SCHEMA(VulkanResidualAddLayerNorm, 1,
+                             OpSchema()
+--- a/onnxruntime/core/graph/contrib_ops/ms_opset.h
++++ b/onnxruntime/core/graph/contrib_ops/ms_opset.h
+@@ -71,6 +71,7 @@
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedAdd);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedMul);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedSiluKeepMatMul);
++class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionAttentionMatMul);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanResidualAddLayerNorm);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu);
+@@ -188,6 +189,7 @@
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedAdd)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedMul)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedSiluKeepMatMul)>());
++    fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionAttentionMatMul)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanResidualAddLayerNorm)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu)>());
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -91,6 +91,11 @@
+   return IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
+ }
+ 
++bool IsSupportedProjectionAttentionMatMulNode(const Node& node) {
++  return node.Domain() == kMSDomain && node.OpType() == "VulkanProjectionAttentionMatMul" &&
++         IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsInt64TensorInput(node, 2);
++}
++
+ bool IsSupportedResidualAddLayerNormNode(const Node& node) {
+   return node.Domain() == kMSDomain && node.OpType() == "VulkanResidualAddLayerNorm" &&
+          IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
+@@ -177,6 +182,11 @@
+   ORT_ENFORCE(found_compute_queue, "VulkanExecutionProvider found no Vulkan device with a compute queue");
+ }
+ #else
++bool IsSupportedProjectionAttentionMatMulNode(const Node& node) {
++  return node.Domain() == kMSDomain && node.OpType() == "VulkanProjectionAttentionMatMul" &&
++         IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsInt64TensorInput(node, 2);
++}
++
+ bool IsSupportedResidualAddLayerNormNode(const Node& node) {
+   return node.Domain() == kMSDomain && node.OpType() == "VulkanResidualAddLayerNorm" &&
+          IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
+@@ -226,7 +236,9 @@
+       supported = IsSupportedAdjacentElementwiseNode(graph, node);
+     } else if (UseVulkanAdjacentGlue() && node.OpType() == "Reshape") {
+       supported = IsSupportedAdjacentReshapeNode(graph, node);
+-    } else if (IsSupportedProjectionFusedElementwiseNode(node) || IsSupportedResidualAddLayerNormNode(node)) {
++    } else if (IsSupportedProjectionFusedElementwiseNode(node) ||
++               IsSupportedProjectionAttentionMatMulNode(node) ||
++               IsSupportedResidualAddLayerNormNode(node)) {
+       supported = true;
+     }
+ 
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -388,6 +388,86 @@
+   return Status::OK();
+ }
+ 
++Status ComputeHostProjectionAttentionMatMul(const float* lhs,
++                                            const float* projection,
++                                            float* y,
++                                            const TensorShape& lhs_shape,
++                                            const std::vector<int64_t>& reshape_dims,
++                                            const std::vector<int64_t>& perm) {
++  ORT_RETURN_IF_NOT(lhs_shape.NumDimensions() == 4, "VulkanProjectionAttentionMatMul requires rank-4 lhs input");
++  ORT_RETURN_IF_NOT(reshape_dims.size() == 4, "VulkanProjectionAttentionMatMul requires rank-4 reshape dims");
++  ORT_RETURN_IF_NOT(perm.size() == 4, "VulkanProjectionAttentionMatMul requires rank-4 perm attr");
++
++  std::vector<int64_t> transposed_shape(4);
++  for (size_t i = 0; i < perm.size(); ++i) {
++    ORT_RETURN_IF_NOT(perm[i] >= 0 && perm[i] < 4, "VulkanProjectionAttentionMatMul perm is out of range");
++    transposed_shape[i] = reshape_dims[static_cast<size_t>(perm[i])];
++  }
++
++  const int64_t batch = lhs_shape[0];
++  const int64_t heads = lhs_shape[1];
++  const int64_t m = lhs_shape[2];
++  const int64_t k = lhs_shape[3];
++  ORT_RETURN_IF_NOT(batch == transposed_shape[0] && heads == transposed_shape[1],
++                    "VulkanProjectionAttentionMatMul batch/head dims must match logical transpose output");
++  ORT_RETURN_IF_NOT(k == transposed_shape[2],
++                    "VulkanProjectionAttentionMatMul lhs inner dimension must match logical transpose reduction dim");
++
++  const int64_t time = reshape_dims[1];
++  const int64_t reshape_heads = reshape_dims[2];
++  const int64_t head_dim = reshape_dims[3];
++  ORT_RETURN_IF_NOT(reshape_dims[0] == batch && reshape_heads == heads,
++                    "VulkanProjectionAttentionMatMul reshape dims must preserve batch and head count");
++  const int64_t n = transposed_shape[3];
++
++  if (perm == std::vector<int64_t>{0, 2, 3, 1}) {
++    ORT_RETURN_IF_NOT(k == head_dim && n == time,
++                      "VulkanProjectionAttentionMatMul perm [0,2,3,1] expects lhs K=head_dim and rhs N=time");
++    for (int64_t b = 0; b < batch; ++b) {
++      for (int64_t h = 0; h < heads; ++h) {
++        for (int64_t row = 0; row < m; ++row) {
++          for (int64_t col = 0; col < n; ++col) {
++            float sum = 0.0f;
++            for (int64_t kk = 0; kk < k; ++kk) {
++              const auto lhs_index = ((((b * heads) + h) * m) + row) * k + kk;
++              const auto rhs_index = ((((b * time) + col) * heads) + h) * head_dim + kk;
++              sum += lhs[lhs_index] * projection[rhs_index];
++            }
++            const auto y_index = ((((b * heads) + h) * m) + row) * n + col;
++            y[y_index] = sum;
++          }
++        }
++      }
++    }
++    return Status::OK();
++  }
++
++  if (perm == std::vector<int64_t>{0, 2, 1, 3}) {
++    ORT_RETURN_IF_NOT(k == time && n == head_dim,
++                      "VulkanProjectionAttentionMatMul perm [0,2,1,3] expects lhs K=time and rhs N=head_dim");
++    for (int64_t b = 0; b < batch; ++b) {
++      for (int64_t h = 0; h < heads; ++h) {
++        for (int64_t row = 0; row < m; ++row) {
++          for (int64_t col = 0; col < n; ++col) {
++            float sum = 0.0f;
++            for (int64_t kk = 0; kk < k; ++kk) {
++              const auto lhs_index = ((((b * heads) + h) * m) + row) * k + kk;
++              const auto rhs_index = ((((b * time) + kk) * heads) + h) * head_dim + col;
++              sum += lhs[lhs_index] * projection[rhs_index];
++            }
++            const auto y_index = ((((b * heads) + h) * m) + row) * n + col;
++            y[y_index] = sum;
++          }
++        }
++      }
++    }
++    return Status::OK();
++  }
++
++  return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
++                         "VulkanProjectionAttentionMatMul only supports audited perms [0,2,3,1] and [0,2,1,3]");
++}
++
+ const char* FusedElementwiseOpName(vulkan::VulkanElementwiseOp op) {
+   if (op == vulkan::VulkanElementwiseOp::Add) {
+     return "VulkanProjectionFusedAdd";
+@@ -710,6 +790,78 @@
+   onnxruntime::MatMul<float> cpu_matmul_;
+ };
+ 
++class VulkanProjectionAttentionMatMul final : public OpKernel {
++ public:
++  explicit VulkanProjectionAttentionMatMul(const OpKernelInfo& info) : OpKernel(info) {
++    ORT_THROW_IF_ERROR(info.GetAttrs<int64_t>("perm", perm_));
++  }
++
++  Status Compute(OpKernelContext* ctx) const override {
++    const auto* lhs = ctx->Input<Tensor>(0);
++    const auto* projection = ctx->Input<Tensor>(1);
++    const auto* shape_tensor = ctx->Input<Tensor>(2);
++    ORT_RETURN_IF_NOT(lhs != nullptr && projection != nullptr && shape_tensor != nullptr,
++                      "VulkanProjectionAttentionMatMul requires lhs, projection, and shape inputs");
++    ORT_RETURN_IF_NOT(perm_.size() == 4, "VulkanProjectionAttentionMatMul requires a rank-4 perm attr");
++
++    const std::vector<int64_t> reshape_dims = ReadReshapeShape(*shape_tensor, projection->Shape(), false);
++    ORT_RETURN_IF_NOT(reshape_dims.size() == 4, "VulkanProjectionAttentionMatMul requires rank-4 reshape dims");
++
++    std::vector<int64_t> transposed_shape(4);
++    for (size_t i = 0; i < perm_.size(); ++i) {
++      ORT_RETURN_IF_NOT(perm_[i] >= 0 && perm_[i] < 4, "VulkanProjectionAttentionMatMul perm is out of range");
++      transposed_shape[i] = reshape_dims[static_cast<size_t>(perm_[i])];
++    }
++
++    ORT_RETURN_IF_NOT(lhs->Shape().NumDimensions() == 4,
++                      "VulkanProjectionAttentionMatMul requires rank-4 lhs input");
++    const std::vector<int64_t> output_dims = {
++        lhs->Shape()[0],
++        lhs->Shape()[1],
++        lhs->Shape()[2],
++        transposed_shape[3],
++    };
++
++    Tensor* y = ctx->Output(0, TensorShape(output_dims));
++    Tensor* transposed_shape_output = ctx->Output(1, TensorShape({4}));
++    auto* transposed_shape_data = transposed_shape_output->MutableData<int64_t>();
++    for (size_t i = 0; i < transposed_shape.size(); ++i) {
++      transposed_shape_data[i] = transposed_shape[i];
++    }
++    if (y->Shape().Size() == 0) {
++      return Status::OK();
++    }
++
++    const auto& input_defs = Node().InputDefs();
++    const auto& output_defs = Node().OutputDefs();
++    const std::string* lhs_name = TensorArgName(input_defs, 0);
++    const std::string* projection_name = TensorArgName(input_defs, 1);
++    const std::string* output_name = TensorArgName(output_defs, 0);
++    const std::string empty_name;
++    const auto lhs_tensor_name = lhs_name != nullptr ? *lhs_name : empty_name;
++    const auto projection_tensor_name = projection_name != nullptr ? *projection_name : empty_name;
++    const auto output_tensor_name = output_name != nullptr ? *output_name : empty_name;
++
++    const float* lhs_data = nullptr;
++    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
++        lhs_tensor_name, lhs->Data<float>(), lhs->Shape().Size(), lhs_data));
++    const float* projection_data = nullptr;
++    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
++        projection_tensor_name, projection->Data<float>(), projection->Shape().Size(), projection_data));
++
++    ORT_RETURN_IF_ERROR(
++        ComputeHostProjectionAttentionMatMul(lhs_data, projection_data, y->MutableData<float>(), lhs->Shape(), reshape_dims, perm_));
++    ClearVulkanMatMulResidency(output_tensor_name);
++    AppendVulkanResidencyTrace(
++        "VulkanProjectionAttentionMatMul", lhs_data, projection_data, y->MutableData<float>(),
++        lhs->Shape().Size(), projection->Shape().Size(), y->Shape().Size(), true, false);
++    return Status::OK();
++  }
++
++ private:
++  std::vector<int64_t> perm_;
++};
++
+ class VulkanResidualAddLayerNorm final : public OpKernel {
+  public:
+   explicit VulkanResidualAddLayerNorm(const OpKernelInfo& info) : OpKernel(info) {
+@@ -872,6 +1024,16 @@
+     VulkanProjectionFusedSiluKeepMatMul);
+ 
+ ONNX_OPERATOR_KERNEL_EX(
++    VulkanProjectionAttentionMatMul,
++    kMSDomain,
++    1,
++    kVulkanExecutionProvider,
++    KernelDefBuilder()
++        .TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
++        .TypeConstraint("shape", DataTypeImpl::GetTensorType<int64_t>()),
++    VulkanProjectionAttentionMatMul);
++
++ONNX_OPERATOR_KERNEL_EX(
+     VulkanResidualAddLayerNorm,
+     kMSDomain,
+     1,
+@@ -897,6 +1059,8 @@
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
+                                                             VulkanProjectionFusedSiluKeepMatMul)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
++                                                            VulkanProjectionAttentionMatMul)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
+                                                             VulkanResidualAddLayerNorm)>,
+   };
+ 

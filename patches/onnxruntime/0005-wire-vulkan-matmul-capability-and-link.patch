@@ -1,0 +1,105 @@
+diff --git a/cmake/onnxruntime_providers_vulkan.cmake b/cmake/onnxruntime_providers_vulkan.cmake
+index 51f9b5f..acacb7f 100644
+--- a/cmake/onnxruntime_providers_vulkan.cmake
++++ b/cmake/onnxruntime_providers_vulkan.cmake
+@@ -7,10 +7,11 @@ if (onnxruntime_USE_VULKAN)
+     "${ONNXRUNTIME_ROOT}/core/providers/vulkan/*.cc"
+   )
+   source_group(TREE ${ONNXRUNTIME_ROOT}/core FILES ${onnxruntime_providers_vulkan_src})
++  find_package(Vulkan REQUIRED)
+   onnxruntime_add_static_library(onnxruntime_providers_vulkan ${onnxruntime_providers_vulkan_src})
+   add_dependencies(onnxruntime_providers_vulkan ${onnxruntime_EXTERNAL_DEPENDENCIES})
+   onnxruntime_add_include_to_target(onnxruntime_providers_vulkan onnxruntime_common onnxruntime_framework onnx onnx_proto ${PROTOBUF_LIB} flatbuffers::flatbuffers Boost::mp11)
+-  target_link_libraries(onnxruntime_providers_vulkan PRIVATE onnx onnxruntime_common onnxruntime_framework ${CMAKE_DL_LIBS})
++  target_link_libraries(onnxruntime_providers_vulkan PUBLIC Vulkan::Vulkan PRIVATE onnx onnxruntime_common onnxruntime_framework ${CMAKE_DL_LIBS})
+   target_compile_definitions(onnxruntime_providers_vulkan PRIVATE USE_VULKAN=1)
+   set_target_properties(onnxruntime_providers_vulkan PROPERTIES FOLDER "ONNXRuntime")
+   set_target_properties(onnxruntime_providers_vulkan PROPERTIES LINKER_LANGUAGE CXX)
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+index 36d4afc..5063976 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -14,7 +14,13 @@
+ #endif
+
+ #include "core/common/common.h"
++#include "core/framework/compute_capability.h"
++#include "core/framework/kernel_lookup.h"
++#include "core/framework/kernel_registry.h"
+ #include "core/graph/constants.h"
++#include "core/graph/graph_viewer.h"
++#include "core/providers/vulkan/vulkan_kernel_registry.h"
++#include "core/providers/vulkan/vulkan_matmul_support.h"
+
+ namespace onnxruntime {
+ namespace {
+@@ -22,6 +28,15 @@ namespace {
+ #if defined(__linux__)
+ using VkGetInstanceProcAddrFn = PFN_vkGetInstanceProcAddr;
+
++bool IsFloatTensorInput(const Node& node, size_t input_index) {
++  if (node.InputDefs().size() <= input_index || node.InputDefs()[input_index]->TypeAsProto() == nullptr ||
++      !node.InputDefs()[input_index]->TypeAsProto()->has_tensor_type()) {
++    return false;
++  }
++
++  return node.InputDefs()[input_index]->TypeAsProto()->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
++}
++
+ void ProbeVulkanRuntime() {
+   void* vulkan_library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+   ORT_ENFORCE(vulkan_library != nullptr, "VulkanExecutionProvider failed to load libvulkan.so.1: ", dlerror());
+@@ -115,4 +130,35 @@ VulkanExecutionProvider::VulkanExecutionProvider(const std::unordered_map<std::s
+   ProbeVulkanRuntime();
+ }
+
++std::shared_ptr<KernelRegistry> VulkanExecutionProvider::GetKernelRegistry() const {
++  static std::shared_ptr<KernelRegistry> kernel_registry = vulkan::GetVulkanKernelRegistry();
++  return kernel_registry;
++}
++
++std::vector<std::unique_ptr<ComputeCapability>> VulkanExecutionProvider::GetCapability(
++    const GraphViewer& graph,
++    const IKernelLookup& /* kernel_lookup */,
++    const GraphOptimizerRegistry& /* graph_optimizer_registry */,
++    IResourceAccountant* /* resource_accountant */) const {
++  std::vector<std::unique_ptr<ComputeCapability>> result;
++  for (const auto& node : graph.Nodes()) {
++    // Capability reporting must mirror the narrow registered kernel rather than
++    // the full ONNX MatMul surface. Avoid CPU fallback capability here: this EP
++    // only claims concrete fp32 shapes that the Vulkan kernel handles.
++    if (!IsFloatTensorInput(node, 0) || !IsFloatTensorInput(node, 1)) {
++      continue;
++    }
++
++    if (!vulkan::IsSupportedStaticFp32MatMulNode(node)) {
++      continue;
++    }
++
++    std::unique_ptr<IndexedSubGraph> sub_graph = std::make_unique<IndexedSubGraph>();
++    sub_graph->nodes.push_back(node.Index());
++    result.push_back(std::make_unique<ComputeCapability>(std::move(sub_graph)));
++  }
++
++  return result;
++}
++
+ }  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.h b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.h
+index e5c9807..474ac08 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.h
+@@ -15,6 +15,13 @@ class VulkanExecutionProvider : public IExecutionProvider {
+   explicit VulkanExecutionProvider(const std::unordered_map<std::string, std::string>& config);
+   ~VulkanExecutionProvider() override = default;
+
++  std::shared_ptr<KernelRegistry> GetKernelRegistry() const override;
++  std::vector<std::unique_ptr<ComputeCapability>> GetCapability(
++      const GraphViewer& graph,
++      const IKernelLookup& kernel_lookup,
++      const GraphOptimizerRegistry& graph_optimizer_registry,
++      IResourceAccountant* resource_accountant) const override;
++
+   const std::unordered_map<std::string, std::string>& GetConfig() const { return config_; }
+
+  private:

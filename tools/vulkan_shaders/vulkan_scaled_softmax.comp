@@ -1,0 +1,80 @@
+#version 450
+
+// Row-wise scaled softmax.
+// Input:  x [rows][cols] (row-major)
+// Output: y [rows][cols]
+// Push constants: rows, cols, scale, mask_fill
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint rows;
+  uint cols;
+  float scale;
+  float mask_fill;
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuffer {
+  float x[];
+};
+
+layout(set = 0, binding = 1, std430) buffer YBuffer {
+  float y[];
+};
+
+shared float s_max[256];
+shared float s_sum[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint cols = params.cols;
+
+  if (row >= params.rows) return;
+
+  uint base = row * cols;
+
+  float local_max = -1.0 / 0.0;
+  for (uint i = tid; i < cols; i += 256) {
+    float v = x[base + i] * params.scale;
+    if (v > local_max) local_max = v;
+  }
+  s_max[tid] = local_max;
+  barrier();
+  memoryBarrierShared();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      float other = s_max[tid + s];
+      if (other > s_max[tid]) s_max[tid] = other;
+    }
+    barrier();
+    memoryBarrierShared();
+  }
+
+  float row_max = s_max[0];
+
+  float local_sum = 0.0;
+  for (uint i = tid; i < cols; i += 256) {
+    float v = x[base + i] * params.scale;
+    local_sum += exp(v - row_max);
+  }
+  s_sum[tid] = local_sum;
+  barrier();
+  memoryBarrierShared();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      s_sum[tid] += s_sum[tid + s];
+    }
+    barrier();
+    memoryBarrierShared();
+  }
+
+  float row_sum = s_sum[0];
+
+  for (uint i = tid; i < cols; i += 256) {
+    float v = x[base + i] * params.scale;
+    y[base + i] = exp(v - row_max) / row_sum;
+  }
+}

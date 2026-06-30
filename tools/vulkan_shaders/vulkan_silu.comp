@@ -1,0 +1,33 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint element_count;
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuffer {
+  float x[];
+};
+
+layout(set = 0, binding = 1, std430) buffer YBuffer {
+  float y[];
+};
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= params.element_count) {
+    return;
+  }
+
+  float v = x[idx];
+  // SiLU: x * sigmoid(x)
+  // Numerically stable: for x >= 0: x/(1+exp(-x)); for x < 0: x*exp(x)/(1+exp(x))
+  float sig;
+  if (v >= 0.0f) {
+    sig = 1.0f / (1.0f + exp(-v));
+  } else {
+    sig = exp(v) / (1.0f + exp(v));
+  }
+  y[idx] = v * sig;
+}

@@ -1,0 +1,196 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+@@ -23,6 +23,9 @@
+     VkBuffer buffer = VK_NULL_HANDLE;
+     void* mapped = nullptr;
+     VkDeviceSize size = 0;
++    VkDevice device = VK_NULL_HANDLE;
++    VkFence fence = VK_NULL_HANDLE;
++    bool wait_pending = false;
+   };
+ 
+   static Status Create(std::unique_ptr<VulkanMatMulRuntime>& runtime);
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+@@ -584,7 +584,7 @@
+   const VkDeviceSize b_size = static_cast<VkDeviceSize>(shape.k) * shape.n * sizeof(float);
+   const VkDeviceSize y_size = static_cast<VkDeviceSize>(shape.batches) * shape.m * shape.n * sizeof(float);
+ 
+-  output_info = {VK_NULL_HANDLE, nullptr, 0};
++  output_info = {VK_NULL_HANDLE, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, false};
+ 
+   const auto total_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_));
+@@ -670,8 +670,10 @@
+     submit_info.pCommandBuffers = &command_buffer_;
+     ORT_RETURN_IF_VK_ERROR(vkQueueSubmit(queue_, 1, &submit_info, fence_),
+                            "Vulkan MatMul failed to submit command buffer");
+-    ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence_, VK_TRUE, std::numeric_limits<uint64_t>::max()),
+-                           "Vulkan MatMul failed while waiting for compute completion");
++    if (materialize_output) {
++      ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence_, VK_TRUE, std::numeric_limits<uint64_t>::max()),
++                             "Vulkan MatMul failed while waiting for compute completion");
++    }
+     submit_wait_done = PhaseClock::now();
+ 
+     if (materialize_output) {
+@@ -682,7 +684,7 @@
+   }();
+ 
+   if (status.IsOK()) {
+-    output_info = {y_buffer_.buffer, y_buffer_.mapped, y_size};
++    output_info = {y_buffer_.buffer, y_buffer_.mapped, y_size, device_, fence_, !materialize_output};
+     AppendVulkanPhaseTiming("MatMul",
+                             shape.batches * shape.m * shape.n,
+                             a_size + rhs_upload_bytes,
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -3,6 +3,7 @@
+ 
+ #include "core/providers/vulkan/vulkan_kernel_registry.h"
+ 
++#include <chrono>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+@@ -80,6 +81,9 @@
+   VkBuffer device_buffer = VK_NULL_HANDLE;
+   const void* mapped_buffer = nullptr;
+   VkDeviceSize size = 0;
++  VkDevice device = VK_NULL_HANDLE;
++  VkFence fence = VK_NULL_HANDLE;
++  bool wait_pending = false;
+ };
+ 
+ std::mutex& VulkanMatMulResidencyMutex() {
+@@ -99,7 +103,8 @@
+   }
+ 
+   std::lock_guard<std::mutex> lock(VulkanMatMulResidencyMutex());
+-  VulkanMatMulResidencyCache()[tensor_name] = VulkanMatMulResidencyEntry{info.buffer, info.mapped, info.size};
++  VulkanMatMulResidencyCache()[tensor_name] =
++      VulkanMatMulResidencyEntry{info.buffer, info.mapped, info.size, info.device, info.fence, info.wait_pending};
+ }
+ 
+ void ClearVulkanMatMulResidency(const std::string& tensor_name) {
+@@ -111,11 +116,58 @@
+   VulkanMatMulResidencyCache().erase(tensor_name);
+ }
+ 
+-const float* ResolveInputDataOrMaterializedBuffer(const std::string& tensor_name,
+-                                                 const float* fallback,
+-                                                 int64_t required_elements) {
++using PhaseClock = std::chrono::steady_clock;
++
++int64_t PhaseMicros(PhaseClock::time_point start, PhaseClock::time_point end) {
++  return std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
++}
++
++const char* VulkanPhaseTimingPath() {
++  const char* path = std::getenv("PARAKEET_VULKAN_PHASE_TIMING");
++  if (path == nullptr || path[0] == '\0') {
++    return nullptr;
++  }
++  return path;
++}
++
++void AppendVulkanDeferredWaitTiming(int64_t wait_us) {
++  const char* path = VulkanPhaseTimingPath();
++  if (path == nullptr) {
++    return;
++  }
++
++  std::lock_guard<std::mutex> lock(VulkanResidencyTraceMutex());
++  std::ofstream out(path, std::ios::app);
++  if (!out) {
++    return;
++  }
++  out << "{\"op\":\"MatMulDeferredWait\""
++      << ",\"provider\":\"VulkanExecutionProvider\""
++      << ",\"elements\":0"
++      << ",\"input_bytes\":0"
++      << ",\"output_bytes\":0"
++      << ",\"lhs_input_bytes\":0"
++      << ",\"rhs_input_bytes\":0"
++      << ",\"rhs_upload_bytes\":0"
++      << ",\"buffer_us\":0"
++      << ",\"upload_us\":0"
++      << ",\"lhs_upload_us\":0"
++      << ",\"rhs_upload_us\":0"
++      << ",\"setup_us\":0"
++      << ",\"submit_wait_us\":" << wait_us
++      << ",\"download_us\":0"
++      << ",\"total_us\":" << wait_us
++      << ",\"rhs_upload_skipped\":false"
++      << "}\n";
++}
++
++Status ResolveInputDataOrMaterializedBuffer(const std::string& tensor_name,
++                                            const float* fallback,
++                                            int64_t required_elements,
++                                            const float*& resolved) {
++  resolved = fallback;
+   if (tensor_name.empty() || fallback == nullptr || required_elements <= 0) {
+-    return fallback;
++    return Status::OK();
+   }
+ 
+   const auto byte_count = static_cast<VkDeviceSize>(required_elements) * sizeof(float);
+@@ -123,10 +175,26 @@
+   auto it = VulkanMatMulResidencyCache().find(tensor_name);
+   if (it == VulkanMatMulResidencyCache().end() || it->second.mapped_buffer == nullptr ||
+       it->second.size < byte_count || it->second.device_buffer == VK_NULL_HANDLE) {
+-    return fallback;
++    return Status::OK();
+   }
+ 
+-  return reinterpret_cast<const float*>(it->second.mapped_buffer);
++  if (it->second.wait_pending) {
++    if (it->second.device == VK_NULL_HANDLE || it->second.fence == VK_NULL_HANDLE) {
++      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan deferred MatMul output is missing wait handles");
++    }
++    const auto wait_start = PhaseClock::now();
++    VkResult wait_result = vkWaitForFences(
++        it->second.device, 1, &it->second.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
++    const auto wait_done = PhaseClock::now();
++    if (wait_result != VK_SUCCESS) {
++      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan deferred MatMul wait failed: VkResult=", wait_result);
++    }
++    AppendVulkanDeferredWaitTiming(PhaseMicros(wait_start, wait_done));
++    it->second.wait_pending = false;
++  }
++
++  resolved = reinterpret_cast<const float*>(it->second.mapped_buffer);
++  return Status::OK();
+ }
+ 
+ std::optional<TensorShape> TryCreateElementwiseOutputShape(const TensorShape& a_shape,
+@@ -340,10 +408,12 @@
+     const std::string* a_name = TensorArgName(input_defs, 0);
+     const std::string* b_name = TensorArgName(input_defs, 1);
+     const std::string empty_name;
+-    const float* a_data = ResolveInputDataOrMaterializedBuffer(
+-        a_name != nullptr ? *a_name : empty_name, a->Data<float>(), a->Shape().Size());
+-    const float* b_data = ResolveInputDataOrMaterializedBuffer(
+-        b_name != nullptr ? *b_name : empty_name, b->Data<float>(), b->Shape().Size());
++    const float* a_data = nullptr;
++    const float* b_data = nullptr;
++    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
++        a_name != nullptr ? *a_name : empty_name, a->Data<float>(), a->Shape().Size(), a_data));
++    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
++        b_name != nullptr ? *b_name : empty_name, b->Data<float>(), b->Shape().Size(), b_data));
+ 
+     float* y_data = y->MutableData<float>();
+     ORT_RETURN_IF_ERROR(ComputeHostElementwise(a_data, b_data, y_data, *shape, op_));
+@@ -385,8 +455,9 @@
+     const auto& input_defs = Node().InputDefs();
+     const std::string* input_name = TensorArgName(input_defs, 0);
+     const std::string empty_name;
+-    const float* input_data = ResolveInputDataOrMaterializedBuffer(
+-        input_name != nullptr ? *input_name : empty_name, input->Data<float>(), input->Shape().Size());
++    const float* input_data = nullptr;
++    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
++        input_name != nullptr ? *input_name : empty_name, input->Data<float>(), input->Shape().Size(), input_data));
+ 
+     float* output_data = output->MutableData<float>();
+     if (bytes > 0) {

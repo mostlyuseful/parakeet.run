@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+external/
+wheelhouse/
+
+# Local environment
+.env
+.env.*
+
+# Temp files
+.tmp/
+
+# Local-only repo operation files
+AGENTS.md
+project-memory.md
+tasks/

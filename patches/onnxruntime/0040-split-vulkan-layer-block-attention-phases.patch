@@ -1,0 +1,285 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index 3a80682..16b7e48 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -305,6 +305,35 @@ void AppendVulkanHostPhaseTiming(const char* op,
+       << "}\n";
+ }
+ 
++void AppendOptionalVulkanHostPhaseTiming(const char* op,
++                                         int64_t elements,
++                                         int64_t input_bytes,
++                                         int64_t output_bytes,
++                                         int64_t total_us) {
++  if (op == nullptr) {
++    return;
++  }
++  AppendVulkanHostPhaseTiming(op, elements, input_bytes, output_bytes, total_us);
++}
++
++struct HostAttentionPhaseNames {
++  const char* norm = nullptr;
++  const char* proj_q = nullptr;
++  const char* proj_k = nullptr;
++  const char* proj_v = nullptr;
++  const char* proj_pos = nullptr;
++  const char* bias_transpose = nullptr;
++  const char* score_qk = nullptr;
++  const char* score_pos = nullptr;
++  const char* relative_shift = nullptr;
++  const char* score_combine = nullptr;
++  const char* masked_softmax = nullptr;
++  const char* value = nullptr;
++  const char* value_transpose = nullptr;
++  const char* out_proj = nullptr;
++  const char* residual_norm = nullptr;
++};
++
+ std::optional<VulkanMatMulResidencyEntry> LookupVulkanMatMulResidency(const std::string& tensor_name,
+                                                                        int64_t required_elements) {
+   if (tensor_name.empty() || required_elements <= 0) {
+@@ -876,12 +905,29 @@ Status ComputeHostEncoderAttentionBlockCore(const float* x,
+                                             int64_t head_size,
+                                             float score_scale,
+                                             const TensorShape& attn_mask_shape,
+-                                            concurrency::ThreadPool* thread_pool) {
++                                            concurrency::ThreadPool* thread_pool,
++                                            const HostAttentionPhaseNames* phase_names = nullptr) {
+   const int64_t rows = batch * sequence_length;
+   const int64_t pos_rows = batch * pos_length;
+-  std::vector<float> normed(static_cast<size_t>(rows * hidden_size));
++  const int64_t hidden_elements = rows * hidden_size;
++  const int64_t hidden_bytes = hidden_elements * static_cast<int64_t>(sizeof(float));
++  const int64_t pos_hidden_elements = pos_rows * hidden_size;
++  const int64_t pos_hidden_bytes = pos_hidden_elements * static_cast<int64_t>(sizeof(float));
++  const int64_t score_elements = batch * num_heads * sequence_length * sequence_length;
++  const int64_t score_bytes = score_elements * static_cast<int64_t>(sizeof(float));
++  const int64_t pos_score_elements = batch * num_heads * sequence_length * pos_length;
++  const int64_t pos_score_bytes = pos_score_elements * static_cast<int64_t>(sizeof(float));
++
++  std::vector<float> normed(static_cast<size_t>(hidden_elements));
++  const auto norm_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostLayerNorm(
+       x, norm_self_att_weight, norm_self_att_bias, normed.data(), rows, hidden_size, 1e-5f));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->norm : nullptr,
++      hidden_elements,
++      hidden_bytes,
++      hidden_bytes,
++      PhaseMicros(norm_start, PhaseClock::now()));
+ 
+   const vulkan::VulkanMatMulShape projection_shape{
+       static_cast<uint32_t>(batch),
+@@ -898,62 +944,153 @@ Status ComputeHostEncoderAttentionBlockCore(const float* x,
+       {batch, pos_length, hidden_size},
+   };
+ 
+-  std::vector<float> q_mm(static_cast<size_t>(rows * hidden_size));
+-  std::vector<float> k_mm(static_cast<size_t>(rows * hidden_size));
+-  std::vector<float> v_mm(static_cast<size_t>(rows * hidden_size));
+-  std::vector<float> pos_mm(static_cast<size_t>(pos_rows * hidden_size));
++  std::vector<float> q_mm(static_cast<size_t>(hidden_elements));
++  std::vector<float> k_mm(static_cast<size_t>(hidden_elements));
++  std::vector<float> v_mm(static_cast<size_t>(hidden_elements));
++  std::vector<float> pos_mm(static_cast<size_t>(pos_hidden_elements));
++  const auto proj_q_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostMatMul(normed.data(), linear_q_weight, q_mm.data(), projection_shape, thread_pool));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->proj_q : nullptr,
++      hidden_elements,
++      hidden_bytes,
++      hidden_bytes,
++      PhaseMicros(proj_q_start, PhaseClock::now()));
++  const auto proj_k_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostMatMul(normed.data(), linear_k_weight, k_mm.data(), projection_shape, thread_pool));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->proj_k : nullptr,
++      hidden_elements,
++      hidden_bytes,
++      hidden_bytes,
++      PhaseMicros(proj_k_start, PhaseClock::now()));
++  const auto proj_v_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostMatMul(normed.data(), linear_v_weight, v_mm.data(), projection_shape, thread_pool));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->proj_v : nullptr,
++      hidden_elements,
++      hidden_bytes,
++      hidden_bytes,
++      PhaseMicros(proj_v_start, PhaseClock::now()));
++  const auto proj_pos_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostMatMul(pos_enc, linear_pos_weight, pos_mm.data(), positional_shape, thread_pool));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->proj_pos : nullptr,
++      pos_hidden_elements,
++      pos_hidden_bytes,
++      pos_hidden_bytes,
++      PhaseMicros(proj_pos_start, PhaseClock::now()));
+ 
+   std::vector<float> q_with_u(q_mm.size());
+   std::vector<float> q_with_v(q_mm.size());
+-  AddHeadBias(q_mm.data(), pos_bias_u, q_with_u.data(), batch, sequence_length, num_heads, head_size);
+-  AddHeadBias(q_mm.data(), pos_bias_v, q_with_v.data(), batch, sequence_length, num_heads, head_size);
+-
+   std::vector<float> q_u_transpose(q_mm.size());
+   std::vector<float> q_v_transpose(q_mm.size());
++  const auto bias_transpose_start = PhaseClock::now();
++  AddHeadBias(q_mm.data(), pos_bias_u, q_with_u.data(), batch, sequence_length, num_heads, head_size);
++  AddHeadBias(q_mm.data(), pos_bias_v, q_with_v.data(), batch, sequence_length, num_heads, head_size);
+   TransposeBTHDToBHTD(q_with_u.data(), q_u_transpose.data(), batch, sequence_length, num_heads, head_size);
+   TransposeBTHDToBHTD(q_with_v.data(), q_v_transpose.data(), batch, sequence_length, num_heads, head_size);
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->bias_transpose : nullptr,
++      hidden_elements,
++      hidden_bytes,
++      hidden_bytes * 2,
++      PhaseMicros(bias_transpose_start, PhaseClock::now()));
+ 
+   const std::vector<int64_t> qkv_shape = {batch, sequence_length, num_heads, head_size};
+   const std::vector<int64_t> pos_proj_shape = {batch, pos_length, num_heads, head_size};
+-  std::vector<float> qk_scores(static_cast<size_t>(batch * num_heads * sequence_length * sequence_length));
+-  std::vector<float> pos_scores(static_cast<size_t>(batch * num_heads * sequence_length * pos_length));
++  std::vector<float> qk_scores(static_cast<size_t>(score_elements));
++  std::vector<float> pos_scores(static_cast<size_t>(pos_score_elements));
++  const auto score_qk_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostProjectionAttentionMatMul(
+       q_u_transpose.data(), k_mm.data(), qk_scores.data(), TensorShape({batch, num_heads, sequence_length, head_size}),
+       qkv_shape, {0, 2, 3, 1}));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->score_qk : nullptr,
++      score_elements,
++      hidden_bytes * 2,
++      score_bytes,
++      PhaseMicros(score_qk_start, PhaseClock::now()));
++  const auto score_pos_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostProjectionAttentionMatMul(
+       q_v_transpose.data(), pos_mm.data(), pos_scores.data(), TensorShape({batch, num_heads, sequence_length, head_size}),
+       pos_proj_shape, {0, 2, 3, 1}));
+-
+-  std::vector<float> shifted_pos_scores(static_cast<size_t>(batch * num_heads * sequence_length * sequence_length));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->score_pos : nullptr,
++      pos_score_elements,
++      hidden_bytes + pos_hidden_bytes,
++      pos_score_bytes,
++      PhaseMicros(score_pos_start, PhaseClock::now()));
++
++  std::vector<float> shifted_pos_scores(static_cast<size_t>(score_elements));
++  const auto relative_shift_start = PhaseClock::now();
+   ComputeHostRelativeShift(pos_scores.data(), shifted_pos_scores.data(), batch, num_heads, sequence_length, pos_length);
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->relative_shift : nullptr,
++      score_elements,
++      pos_score_bytes,
++      score_bytes,
++      PhaseMicros(relative_shift_start, PhaseClock::now()));
+ 
+   std::vector<float> scores(qk_scores.size());
++  const auto score_combine_start = PhaseClock::now();
+   for (size_t i = 0; i < scores.size(); ++i) {
+     scores[i] = (qk_scores[i] + shifted_pos_scores[i]) / score_scale;
+   }
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->score_combine : nullptr,
++      score_elements,
++      score_bytes * 2,
++      score_bytes,
++      PhaseMicros(score_combine_start, PhaseClock::now()));
+ 
+   std::vector<float> masked_probs(scores.size());
++  const auto masked_softmax_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostAttentionMaskedSoftmax(
+       scores.data(), attn_mask, masked_probs.data(), TensorShape({batch, num_heads, sequence_length, sequence_length}),
+       attn_mask_shape));
+-
+-  std::vector<float> attn_value(static_cast<size_t>(batch * num_heads * sequence_length * head_size));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->masked_softmax : nullptr,
++      score_elements,
++      score_bytes + attn_mask_shape.Size() * static_cast<int64_t>(sizeof(bool)),
++      score_bytes,
++      PhaseMicros(masked_softmax_start, PhaseClock::now()));
++
++  std::vector<float> attn_value(static_cast<size_t>(hidden_elements));
++  const auto value_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostProjectionAttentionMatMul(
+       masked_probs.data(), v_mm.data(), attn_value.data(), TensorShape({batch, num_heads, sequence_length, sequence_length}),
+       qkv_shape, {0, 2, 1, 3}));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->value : nullptr,
++      hidden_elements,
++      score_bytes + hidden_bytes,
++      hidden_bytes,
++      PhaseMicros(value_start, PhaseClock::now()));
+ 
+   std::vector<float> attn_value_transposed(attn_value.size());
++  const auto value_transpose_start = PhaseClock::now();
+   TransposeBHTDToBTHD(attn_value.data(), attn_value_transposed.data(), batch, num_heads, sequence_length, head_size);
+-
+-  std::vector<float> out_proj(static_cast<size_t>(rows * hidden_size));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->value_transpose : nullptr,
++      hidden_elements,
++      hidden_bytes,
++      hidden_bytes,
++      PhaseMicros(value_transpose_start, PhaseClock::now()));
++
++  std::vector<float> out_proj(static_cast<size_t>(hidden_elements));
++  const auto out_proj_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostMatMul(
+       attn_value_transposed.data(), out_proj_weight, out_proj.data(), projection_shape, thread_pool));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->out_proj : nullptr,
++      hidden_elements,
++      hidden_bytes,
++      hidden_bytes,
++      PhaseMicros(out_proj_start, PhaseClock::now()));
+ 
+   std::vector<float> residual(out_proj.size());
++  const auto residual_norm_start = PhaseClock::now();
+   for (size_t i = 0; i < residual.size(); ++i) {
+     residual[i] = out_proj[i] + x[i];
+   }
+@@ -963,6 +1100,12 @@ Status ComputeHostEncoderAttentionBlockCore(const float* x,
+ 
+   ORT_RETURN_IF_ERROR(
+       ComputeHostLayerNorm(residual.data(), norm_conv_weight, norm_conv_bias, y, rows, hidden_size, 1e-5f));
++  AppendOptionalVulkanHostPhaseTiming(
++      phase_names != nullptr ? phase_names->residual_norm : nullptr,
++      hidden_elements,
++      hidden_bytes * 2,
++      hidden_bytes,
++      PhaseMicros(residual_norm_start, PhaseClock::now()));
+   return Status::OK();
+ }
+ 
+@@ -1244,12 +1387,29 @@ Status ComputeHostEncoderLayerBlock(const float* x,
+   std::vector<float> attention_residual(static_cast<size_t>(tensor_elements));
+   std::vector<float> norm_conv(static_cast<size_t>(tensor_elements));
+   const auto attention_start = PhaseClock::now();
++  const HostAttentionPhaseNames attention_phase_names{
++      "VulkanEncoderLayerBlock/AttentionNorm",
++      "VulkanEncoderLayerBlock/AttentionProjQ",
++      "VulkanEncoderLayerBlock/AttentionProjK",
++      "VulkanEncoderLayerBlock/AttentionProjV",
++      "VulkanEncoderLayerBlock/AttentionProjPos",
++      "VulkanEncoderLayerBlock/AttentionBiasTranspose",
++      "VulkanEncoderLayerBlock/AttentionScoreQK",
++      "VulkanEncoderLayerBlock/AttentionScorePos",
++      "VulkanEncoderLayerBlock/AttentionRelativeShift",
++      "VulkanEncoderLayerBlock/AttentionScoreCombine",
++      "VulkanEncoderLayerBlock/AttentionMaskedSoftmax",
++      "VulkanEncoderLayerBlock/AttentionValue",
++      "VulkanEncoderLayerBlock/AttentionValueTranspose",
++      "VulkanEncoderLayerBlock/AttentionOutProj",
++      "VulkanEncoderLayerBlock/AttentionResidualNorm",
++  };
+   ORT_RETURN_IF_ERROR(ComputeHostEncoderAttentionBlockCore(
+       ff1_residual.data(), pos_enc, attn_mask, norm_self_att_weight, norm_self_att_bias, linear_q_weight,
+       linear_k_weight, linear_v_weight, linear_pos_weight, pos_bias_u, pos_bias_v, out_proj_weight,
+       norm_conv_weight, norm_conv_bias, norm_conv.data(), attention_residual.data(), batch, sequence_length,
+       pos_length, hidden_size, num_heads, head_size, score_scale,
+-      TensorShape({batch, 1, sequence_length, sequence_length}), thread_pool));
++      TensorShape({batch, 1, sequence_length, sequence_length}), thread_pool, &attention_phase_names));
+   AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/Attention", tensor_elements, tensor_bytes, tensor_bytes,
+                               PhaseMicros(attention_start, PhaseClock::now()));
+ 

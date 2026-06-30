@@ -1,0 +1,53 @@
+#version 450
+
+// Audited exact-attention head packer.
+// Modes:
+//   0: input [rows, heads*head_dim] -> output [heads, rows, head_dim]
+//   1: input [rows, heads*head_dim] -> output [heads, head_dim, rows]
+// Optional bias add is applied for modes that use query-side buffers.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint rows;
+  uint heads;
+  uint head_dim;
+  uint mode;
+  uint add_bias;
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer {
+  float input_data[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer BiasBuffer {
+  float bias_data[];
+};
+
+layout(set = 0, binding = 2, std430) buffer OutputBuffer {
+  float output_data[];
+};
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint row = gl_GlobalInvocationID.y;
+  uint head = gl_GlobalInvocationID.z;
+
+  if (row >= params.rows || head >= params.heads || d >= params.head_dim) {
+    return;
+  }
+
+  uint hidden_idx = head * params.head_dim + d;
+  float value = input_data[row * (params.heads * params.head_dim) + hidden_idx];
+  if (params.add_bias != 0u) {
+    value += bias_data[hidden_idx];
+  }
+
+  uint out_idx;
+  if (params.mode == 0u) {
+    out_idx = ((head * params.rows) + row) * params.head_dim + d;
+  } else {
+    out_idx = ((head * params.head_dim) + d) * params.rows + row;
+  }
+  output_data[out_idx] = value;
+}

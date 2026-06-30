@@ -1,0 +1,77 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index b5a3ed4..d08c063 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -1073,11 +1073,19 @@ Status ComputeHostConvModuleBlock(const float* norm_conv,
+                                   concurrency::ThreadPool* thread_pool) {
+   const int64_t rows = batch * sequence_length;
+   const int64_t pw1_channels = hidden_size * 2;
+-  std::vector<float> pointwise1(static_cast<size_t>(rows * pw1_channels));
++  const int64_t pw1_elements = rows * pw1_channels;
++  const int64_t hidden_elements = rows * hidden_size;
++
++  std::vector<float> pointwise1(static_cast<size_t>(pw1_elements));
++  const auto pw1_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostPointwiseConv1d(
+       norm_conv, conv_pw1_weight, pointwise1.data(), batch, sequence_length, hidden_size, pw1_channels, thread_pool));
++  AppendVulkanHostPhaseTiming(
++      "VulkanEncoderLayerBlock/ConvPw1", pw1_elements, hidden_elements * static_cast<int64_t>(sizeof(float)),
++      pw1_elements * static_cast<int64_t>(sizeof(float)), PhaseMicros(pw1_start, PhaseClock::now()));
+ 
+-  std::vector<float> masked_glu(static_cast<size_t>(rows * hidden_size));
++  std::vector<float> masked_glu(static_cast<size_t>(hidden_elements));
++  const auto glu_mask_start = PhaseClock::now();
+   for (int64_t b = 0; b < batch; ++b) {
+     for (int64_t t = 0; t < sequence_length; ++t) {
+       const bool masked = conv_mask[static_cast<size_t>(b * sequence_length + t)];
+@@ -1090,24 +1098,48 @@ Status ComputeHostConvModuleBlock(const float* norm_conv,
+       }
+     }
+   }
++  AppendVulkanHostPhaseTiming(
++      "VulkanEncoderLayerBlock/ConvGluMask", hidden_elements,
++      pw1_elements * static_cast<int64_t>(sizeof(float)), hidden_elements * static_cast<int64_t>(sizeof(float)),
++      PhaseMicros(glu_mask_start, PhaseClock::now()));
+ 
+-  std::vector<float> depthwise(static_cast<size_t>(rows * hidden_size));
++  std::vector<float> depthwise(static_cast<size_t>(hidden_elements));
++  const auto depthwise_start = PhaseClock::now();
+   ComputeHostDepthwiseConv1d(masked_glu.data(), conv_dw_weight, conv_dw_bias, depthwise.data(), batch,
+                              sequence_length, hidden_size, kernel_size);
++  AppendVulkanHostPhaseTiming(
++      "VulkanEncoderLayerBlock/ConvDepthwise", hidden_elements,
++      hidden_elements * static_cast<int64_t>(sizeof(float)), hidden_elements * static_cast<int64_t>(sizeof(float)),
++      PhaseMicros(depthwise_start, PhaseClock::now()));
+ 
+   std::vector<float> activated(depthwise.size());
++  const auto activation_start = PhaseClock::now();
+   for (size_t i = 0; i < depthwise.size(); ++i) {
+     activated[i] = depthwise[i] * ComputeHostSigmoid(depthwise[i]);
+   }
++  AppendVulkanHostPhaseTiming(
++      "VulkanEncoderLayerBlock/ConvActivation", hidden_elements,
++      hidden_elements * static_cast<int64_t>(sizeof(float)), hidden_elements * static_cast<int64_t>(sizeof(float)),
++      PhaseMicros(activation_start, PhaseClock::now()));
+ 
+-  std::vector<float> pointwise2(static_cast<size_t>(rows * hidden_size));
++  std::vector<float> pointwise2(static_cast<size_t>(hidden_elements));
++  const auto pw2_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostPointwiseConv1d(
+       activated.data(), conv_pw2_weight, pointwise2.data(), batch, sequence_length, hidden_size, hidden_size,
+       thread_pool));
++  AppendVulkanHostPhaseTiming(
++      "VulkanEncoderLayerBlock/ConvPw2", hidden_elements,
++      hidden_elements * static_cast<int64_t>(sizeof(float)), hidden_elements * static_cast<int64_t>(sizeof(float)),
++      PhaseMicros(pw2_start, PhaseClock::now()));
+ 
++  const auto residual_start = PhaseClock::now();
+   for (size_t i = 0; i < pointwise2.size(); ++i) {
+     residual_output[i] = attention_residual[i] + pointwise2[i];
+   }
++  AppendVulkanHostPhaseTiming(
++      "VulkanEncoderLayerBlock/ConvResidual", hidden_elements,
++      hidden_elements * static_cast<int64_t>(sizeof(float)), hidden_elements * static_cast<int64_t>(sizeof(float)),
++      PhaseMicros(residual_start, PhaseClock::now()));
+   return Status::OK();
+ }
+ 

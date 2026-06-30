@@ -1,0 +1,649 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+@@ -33,6 +33,17 @@
+     bool wait_pending = false;
+   };
+ 
++  struct VulkanAttentionLayoutMatMulShape {
++    uint32_t batches;
++    uint32_t lhs_m;
++    uint32_t output_n;
++    uint32_t lhs_k;
++    uint32_t heads;
++    uint32_t shape_a;
++    uint32_t shape_k;
++    uint32_t perm_kind;
++  };
++
+   static Status Create(std::unique_ptr<VulkanMatMulRuntime>& runtime);
+ 
+   VulkanMatMulRuntime(const VulkanMatMulRuntime&) = delete;
+@@ -46,6 +57,14 @@
+                  bool materialize_output,
+                  OutputBufferInfo& output_info,
+                  const InputBufferInfo* resident_a = nullptr) const;
++  Status ComputeAttentionLayout(const float* lhs,
++                                const float* source,
++                                float* y,
++                                const VulkanAttentionLayoutMatMulShape& shape,
++                                bool materialize_output,
++                                OutputBufferInfo& output_info,
++                                const InputBufferInfo* resident_lhs = nullptr,
++                                const InputBufferInfo* resident_source = nullptr) const;
+ 
+  private:
+   VulkanMatMulRuntime() = default;
+@@ -77,6 +96,8 @@
+   VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
+   VkShaderModule shader_module_ = VK_NULL_HANDLE;
+   VkPipeline pipeline_ = VK_NULL_HANDLE;
++  VkShaderModule attention_shader_module_ = VK_NULL_HANDLE;
++  VkPipeline attention_pipeline_ = VK_NULL_HANDLE;
+   VkCommandPool command_pool_ = VK_NULL_HANDLE;
+ 
+   mutable CachedHostBuffer a_buffer_;
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+@@ -404,6 +404,9 @@
+     0x000200f9u, 0x00000178u, 0x000200f8u, 0x00000178u, 0x000200f9u, 0x00000140u,
+     0x000200f8u, 0x00000140u, 0x000100fdu, 0x00010038u,
+ };
++
++#include "core/providers/vulkan/vulkan_attention_layout_matmul_spirv.inc"
++
+ struct MatMulPushConstants {
+   uint32_t m;
+   uint32_t n;
+@@ -411,6 +414,16 @@
+   uint32_t batches;
+ };
+ 
++struct AttentionLayoutPushConstants {
++  uint32_t lhs_m;
++  uint32_t output_n;
++  uint32_t lhs_k;
++  uint32_t heads;
++  uint32_t shape_a;
++  uint32_t shape_k;
++  uint32_t perm_kind;
++};
++
+ uint32_t DivRoundUp(uint32_t value, uint32_t divisor) {
+   return (value + divisor - 1) / divisor;
+ }
+@@ -595,6 +608,12 @@
+     if (command_pool_ != VK_NULL_HANDLE) {
+       vkDestroyCommandPool(device_, command_pool_, nullptr);
+     }
++    if (attention_pipeline_ != VK_NULL_HANDLE) {
++      vkDestroyPipeline(device_, attention_pipeline_, nullptr);
++    }
++    if (attention_shader_module_ != VK_NULL_HANDLE) {
++      vkDestroyShaderModule(device_, attention_shader_module_, nullptr);
++    }
+     if (pipeline_ != VK_NULL_HANDLE) {
+       vkDestroyPipeline(device_, pipeline_, nullptr);
+     }
+@@ -685,7 +704,9 @@
+   VkPushConstantRange push_constant_range{};
+   push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+   push_constant_range.offset = 0;
+-  push_constant_range.size = sizeof(MatMulPushConstants);
++  push_constant_range.size = sizeof(MatMulPushConstants) > sizeof(AttentionLayoutPushConstants)
++                                 ? sizeof(MatMulPushConstants)
++                                 : sizeof(AttentionLayoutPushConstants);
+ 
+   VkPipelineLayoutCreateInfo pipeline_layout_info{};
+   pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+@@ -716,6 +737,27 @@
+   ORT_RETURN_IF_VK_ERROR(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline_),
+                          "Vulkan MatMul failed to create compute pipeline");
+ 
++  VkShaderModuleCreateInfo attention_shader_module_info{};
++  attention_shader_module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
++  attention_shader_module_info.codeSize = sizeof(kAttentionLayoutMatMulSpirv);
++  attention_shader_module_info.pCode = kAttentionLayoutMatMulSpirv;
++  ORT_RETURN_IF_VK_ERROR(vkCreateShaderModule(device_, &attention_shader_module_info, nullptr, &attention_shader_module_),
++                         "VulkanProjectionAttentionMatMul failed to create shader module");
++
++  VkPipelineShaderStageCreateInfo attention_shader_stage{};
++  attention_shader_stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++  attention_shader_stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++  attention_shader_stage.module = attention_shader_module_;
++  attention_shader_stage.pName = "main";
++
++  VkComputePipelineCreateInfo attention_pipeline_info{};
++  attention_pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
++  attention_pipeline_info.stage = attention_shader_stage;
++  attention_pipeline_info.layout = pipeline_layout_;
++  ORT_RETURN_IF_VK_ERROR(
++      vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &attention_pipeline_info, nullptr, &attention_pipeline_),
++      "VulkanProjectionAttentionMatMul failed to create compute pipeline");
++
+   return Status::OK();
+ }
+ 
+@@ -944,6 +986,163 @@
+   }
+   return status;
+ }
++
++Status VulkanMatMulRuntime::ComputeAttentionLayout(const float* lhs,
++                                                   const float* source,
++                                                   float* y,
++                                                   const VulkanAttentionLayoutMatMulShape& shape,
++                                                   bool materialize_output,
++                                                   OutputBufferInfo& output_info,
++                                                   const InputBufferInfo* resident_lhs,
++                                                   const InputBufferInfo* resident_source) const {
++  if (lhs == nullptr || source == nullptr || y == nullptr) {
++    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
++                           "VulkanProjectionAttentionMatMul runtime received null tensor data");
++  }
++
++  const VkDeviceSize lhs_size = static_cast<VkDeviceSize>(shape.batches) * shape.heads * shape.lhs_m * shape.lhs_k *
++                                sizeof(float);
++  const VkDeviceSize source_size =
++      static_cast<VkDeviceSize>(shape.batches) * shape.shape_a * shape.heads * shape.shape_k * sizeof(float);
++  const VkDeviceSize y_size =
++      static_cast<VkDeviceSize>(shape.batches) * shape.heads * shape.lhs_m * shape.output_n * sizeof(float);
++
++  output_info = {VK_NULL_HANDLE, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, false};
++
++  const bool use_resident_lhs =
++      resident_lhs != nullptr && resident_lhs->buffer != VK_NULL_HANDLE && resident_lhs->size >= lhs_size;
++  const bool use_resident_source = resident_source != nullptr && resident_source->buffer != VK_NULL_HANDLE &&
++                                   resident_source->size >= source_size;
++
++  const auto total_start = PhaseClock::now();
++  if (!use_resident_lhs) {
++    ORT_RETURN_IF_ERROR(EnsureHostBuffer(lhs_size, a_buffer_));
++  }
++  if (!use_resident_source) {
++    ORT_RETURN_IF_ERROR(EnsureHostBuffer(source_size, b_buffer_));
++  }
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_));
++  const auto buffer_done = PhaseClock::now();
++
++  const auto lhs_upload_start = PhaseClock::now();
++  if (!use_resident_lhs) {
++    ORT_RETURN_IF_ERROR(CopyToBuffer(lhs, lhs_size, a_buffer_.mapped));
++  }
++  const auto lhs_upload_done = PhaseClock::now();
++
++  const auto rhs_upload_start = PhaseClock::now();
++  if (!use_resident_source) {
++    ORT_RETURN_IF_ERROR(CopyToBuffer(source, source_size, b_buffer_.mapped));
++  }
++  const auto rhs_upload_done = PhaseClock::now();
++  const auto upload_done = PhaseClock::now();
++
++  ORT_RETURN_IF_ERROR(EnsureDescriptorSet());
++  ORT_RETURN_IF_ERROR(EnsureCommandResources());
++  ORT_RETURN_IF_VK_ERROR(vkResetCommandBuffer(command_buffer_, 0), "Vulkan MatMul failed to reset command buffer");
++  ORT_RETURN_IF_VK_ERROR(vkResetFences(device_, 1, &fence_), "Vulkan MatMul failed to reset fence");
++
++  PhaseTimePoint setup_done{};
++  PhaseTimePoint submit_wait_done{};
++  PhaseTimePoint download_done{};
++  Status status = [&]() -> Status {
++    std::array<VkDescriptorBufferInfo, 3> buffer_infos{{
++        {use_resident_lhs ? resident_lhs->buffer : a_buffer_.buffer, 0, lhs_size},
++        {use_resident_source ? resident_source->buffer : b_buffer_.buffer, 0, source_size},
++        {y_buffer_.buffer, 0, y_size},
++    }};
++    std::array<VkWriteDescriptorSet, 3> writes{};
++    for (uint32_t i = 0; i < writes.size(); ++i) {
++      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++      writes[i].dstSet = descriptor_set_;
++      writes[i].dstBinding = i;
++      writes[i].descriptorCount = 1;
++      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++      writes[i].pBufferInfo = &buffer_infos[i];
++    }
++    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
++
++    VkCommandBufferBeginInfo begin_info{};
++    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    ORT_RETURN_IF_VK_ERROR(vkBeginCommandBuffer(command_buffer_, &begin_info),
++                           "Vulkan MatMul failed to begin command buffer");
++
++    vkCmdBindPipeline(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, attention_pipeline_);
++    vkCmdBindDescriptorSets(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1,
++                            &descriptor_set_, 0, nullptr);
++    const AttentionLayoutPushConstants push_constants{
++        shape.lhs_m,
++        shape.output_n,
++        shape.lhs_k,
++        shape.heads,
++        shape.shape_a,
++        shape.shape_k,
++        shape.perm_kind,
++    };
++    vkCmdPushConstants(command_buffer_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                       sizeof(push_constants), &push_constants);
++    vkCmdDispatch(command_buffer_, DivRoundUp(shape.output_n, kLocalSizeX), DivRoundUp(shape.lhs_m, kLocalSizeY),
++                  shape.batches * shape.heads);
++
++    VkBufferMemoryBarrier barrier{};
++    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++    barrier.dstAccessMask = materialize_output ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
++    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.buffer = y_buffer_.buffer;
++    barrier.offset = 0;
++    barrier.size = y_size;
++    vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                         materialize_output ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                         0, 0, nullptr, 1, &barrier, 0, nullptr);
++
++    ORT_RETURN_IF_VK_ERROR(vkEndCommandBuffer(command_buffer_), "Vulkan MatMul failed to end command buffer");
++    setup_done = PhaseClock::now();
++
++    VkSubmitInfo submit_info{};
++    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++    submit_info.commandBufferCount = 1;
++    submit_info.pCommandBuffers = &command_buffer_;
++    ORT_RETURN_IF_VK_ERROR(vkQueueSubmit(queue_, 1, &submit_info, fence_),
++                           "Vulkan MatMul failed to submit command buffer");
++    if (materialize_output) {
++      ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence_, VK_TRUE, std::numeric_limits<uint64_t>::max()),
++                             "Vulkan MatMul failed while waiting for compute completion");
++    }
++    submit_wait_done = PhaseClock::now();
++
++    if (materialize_output) {
++      ORT_RETURN_IF_ERROR(CopyFromBuffer(y_buffer_.mapped, y_size, y));
++    }
++    download_done = PhaseClock::now();
++    return Status::OK();
++  }();
++
++  if (status.IsOK()) {
++    output_info = {y_buffer_.buffer, y_buffer_.mapped, y_size, device_, fence_, !materialize_output};
++    const VkDeviceSize lhs_upload_bytes = use_resident_lhs ? 0 : lhs_size;
++    const VkDeviceSize rhs_upload_bytes = use_resident_source ? 0 : source_size;
++    AppendVulkanPhaseTiming("VulkanProjectionAttentionMatMul",
++                            shape.batches * shape.heads * shape.lhs_m * shape.output_n,
++                            lhs_upload_bytes + rhs_upload_bytes,
++                            y_size,
++                            lhs_size,
++                            source_size,
++                            rhs_upload_bytes,
++                            PhaseMicros(total_start, buffer_done),
++                            PhaseMicros(buffer_done, upload_done),
++                            PhaseMicros(lhs_upload_start, lhs_upload_done),
++                            PhaseMicros(rhs_upload_start, rhs_upload_done),
++                            PhaseMicros(upload_done, setup_done),
++                            PhaseMicros(setup_done, submit_wait_done),
++                            PhaseMicros(submit_wait_done, download_done),
++                            PhaseMicros(total_start, download_done),
++                            use_resident_source);
++  }
++  return status;
++}
+ 
+ }  // namespace vulkan
+ }  // namespace onnxruntime
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -815,6 +815,10 @@
+ 
+     ORT_RETURN_IF_NOT(lhs->Shape().NumDimensions() == 4,
+                       "VulkanProjectionAttentionMatMul requires rank-4 lhs input");
++    ORT_RETURN_IF_NOT(FitsUint32(lhs->Shape()[0]) && FitsUint32(lhs->Shape()[1]) && FitsUint32(lhs->Shape()[2]) &&
++                          FitsUint32(lhs->Shape()[3]) && FitsUint32(reshape_dims[1]) && FitsUint32(reshape_dims[3]) &&
++                          FitsUint32(transposed_shape[3]),
++                      "VulkanProjectionAttentionMatMul requires uint32-compatible audited dimensions");
+     const std::vector<int64_t> output_dims = {
+         lhs->Shape()[0],
+         lhs->Shape()[1],
+@@ -832,6 +836,27 @@
+       return Status::OK();
+     }
+ 
++    uint32_t perm_kind = 0;
++    if (perm_ == std::vector<int64_t>{0, 2, 3, 1}) {
++      perm_kind = 0;
++    } else if (perm_ == std::vector<int64_t>{0, 2, 1, 3}) {
++      perm_kind = 1;
++    } else {
++      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
++                             "VulkanProjectionAttentionMatMul only supports audited perms [0,2,3,1] and [0,2,1,3]");
++    }
++
++    const vulkan::VulkanMatMulRuntime::VulkanAttentionLayoutMatMulShape attention_shape{
++        static_cast<uint32_t>(lhs->Shape()[0]),
++        static_cast<uint32_t>(lhs->Shape()[2]),
++        static_cast<uint32_t>(transposed_shape[3]),
++        static_cast<uint32_t>(lhs->Shape()[3]),
++        static_cast<uint32_t>(lhs->Shape()[1]),
++        static_cast<uint32_t>(reshape_dims[1]),
++        static_cast<uint32_t>(reshape_dims[3]),
++        perm_kind,
++    };
++
+     const auto& input_defs = Node().InputDefs();
+     const auto& output_defs = Node().OutputDefs();
+     const std::string* lhs_name = TensorArgName(input_defs, 0);
+@@ -842,24 +867,44 @@
+     const auto projection_tensor_name = projection_name != nullptr ? *projection_name : empty_name;
+     const auto output_tensor_name = output_name != nullptr ? *output_name : empty_name;
+ 
+-    const float* lhs_data = nullptr;
+-    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
+-        lhs_tensor_name, lhs->Data<float>(), lhs->Shape().Size(), lhs_data));
+-    const float* projection_data = nullptr;
+-    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
+-        projection_tensor_name, projection->Data<float>(), projection->Shape().Size(), projection_data));
+-
+-    ORT_RETURN_IF_ERROR(
+-        ComputeHostProjectionAttentionMatMul(lhs_data, projection_data, y->MutableData<float>(), lhs->Shape(), reshape_dims, perm_));
+-    ClearVulkanMatMulResidency(output_tensor_name);
++    auto resident_lhs_entry = LookupVulkanMatMulResidency(lhs_tensor_name, lhs->Shape().Size());
++    std::optional<vulkan::VulkanMatMulRuntime::InputBufferInfo> resident_lhs;
++    if (resident_lhs_entry.has_value()) {
++      resident_lhs = ToMatMulInputBufferInfo(*resident_lhs_entry);
++    }
++    auto resident_projection_entry = LookupVulkanMatMulResidency(projection_tensor_name, projection->Shape().Size());
++    std::optional<vulkan::VulkanMatMulRuntime::InputBufferInfo> resident_projection;
++    if (resident_projection_entry.has_value()) {
++      resident_projection = ToMatMulInputBufferInfo(*resident_projection_entry);
++    }
++
++    const bool materialize_output = !AllDirectOutputConsumersAreVulkan(Node());
++    vulkan::VulkanMatMulRuntime::OutputBufferInfo output_info{};
++    std::lock_guard<std::mutex> lock(runtime_mutex_);
++    if (!runtime_) {
++      ORT_RETURN_IF_ERROR(vulkan::VulkanMatMulRuntime::Create(runtime_));
++    }
++    float* y_data = y->MutableData<float>();
++    ORT_RETURN_IF_ERROR(runtime_->ComputeAttentionLayout(
++        lhs->Data<float>(), projection->Data<float>(), y_data, attention_shape, materialize_output, output_info,
++        resident_lhs.has_value() ? &*resident_lhs : nullptr,
++        resident_projection.has_value() ? &*resident_projection : nullptr));
++
++    if (HasDirectOutputConsumerOnVulkan(Node())) {
++      UpdateVulkanMatMulResidency(output_tensor_name, output_info);
++    } else {
++      ClearVulkanMatMulResidency(output_tensor_name);
++    }
+     AppendVulkanResidencyTrace(
+-        "VulkanProjectionAttentionMatMul", lhs_data, projection_data, y->MutableData<float>(),
+-        lhs->Shape().Size(), projection->Shape().Size(), y->Shape().Size(), true, false);
++        "VulkanProjectionAttentionMatMul", lhs->Data<float>(), projection->Data<float>(), y_data,
++        lhs->Shape().Size(), projection->Shape().Size(), y->Shape().Size(), false, materialize_output);
+     return Status::OK();
+   }
+ 
+  private:
+   std::vector<int64_t> perm_;
++  mutable std::mutex runtime_mutex_;
++  mutable std::unique_ptr<vulkan::VulkanMatMulRuntime> runtime_;
+ };
+ 
+ class VulkanResidualAddLayerNorm final : public OpKernel {
+--- a/onnxruntime/core/providers/vulkan/vulkan_attention_layout_matmul.comp
++++ b/onnxruntime/core/providers/vulkan/vulkan_attention_layout_matmul.comp
+@@ -0,0 +1,51 @@
++#version 450
++layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
++
++layout(binding = 0, std430) readonly buffer AStorage {
++  float a[];
++} lhs_buf;
++
++layout(binding = 1, std430) readonly buffer BStorage {
++  float b[];
++} src_buf;
++
++layout(binding = 2, std430) buffer YStorage {
++  float y[];
++} y_buf;
++
++layout(push_constant) uniform AttentionLayoutParams {
++  uint lhs_m;
++  uint output_n;
++  uint lhs_k;
++  uint heads;
++  uint shape_a;
++  uint shape_k;
++  uint perm_kind;
++} params;
++
++uint source_index(uint batch, uint head, uint n, uint k) {
++  if (params.perm_kind == 0u) {
++    return (((((batch * params.shape_a) + n) * params.heads) + head) * params.shape_k) + k;
++  }
++  return (((((batch * params.shape_a) + k) * params.heads) + head) * params.shape_k) + n;
++}
++
++void main() {
++  uint n = gl_GlobalInvocationID.x;
++  uint m = gl_GlobalInvocationID.y;
++  uint h = gl_GlobalInvocationID.z % params.heads;
++  uint batch_index = gl_GlobalInvocationID.z / params.heads;
++  if (n >= params.output_n || m >= params.lhs_m) {
++    return;
++  }
++
++  float result = 0.0;
++  for (uint k = 0u; k < params.lhs_k; ++k) {
++    uint lhs_index = (((((batch_index * params.heads) + h) * params.lhs_m) + m) * params.lhs_k) + k;
++    uint b_index = source_index(batch_index, h, n, k);
++    result += lhs_buf.a[lhs_index] * src_buf.b[b_index];
++  }
++
++  uint out_index = (((((batch_index * params.heads) + h) * params.lhs_m) + m) * params.output_n) + n;
++  y_buf.y[out_index] = result;
++}
+--- a/onnxruntime/core/providers/vulkan/vulkan_attention_layout_matmul_spirv.inc
++++ b/onnxruntime/core/providers/vulkan/vulkan_attention_layout_matmul_spirv.inc
+@@ -0,0 +1,205 @@
++static constexpr uint32_t kAttentionLayoutMatMulSpirv[] = {
++    0x07230203u, 0x00010000u, 0x0008000bu, 0x000000c3u, 0x00000000u, 0x00020011u,
++    0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
++    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u,
++    0x00000004u, 0x6e69616du, 0x00000000u, 0x00000045u, 0x00060010u, 0x00000004u,
++    0x00000011u, 0x00000010u, 0x00000010u, 0x00000001u, 0x00030003u, 0x00000002u,
++    0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00090005u,
++    0x0000000du, 0x72756f73u, 0x695f6563u, 0x7865646eu, 0x3b317528u, 0x753b3175u,
++    0x31753b31u, 0x0000003bu, 0x00040005u, 0x00000009u, 0x63746162u, 0x00000068u,
++    0x00040005u, 0x0000000au, 0x64616568u, 0x00000000u, 0x00030005u, 0x0000000bu,
++    0x0000006eu, 0x00030005u, 0x0000000cu, 0x0000006bu, 0x00080005u, 0x0000000fu,
++    0x65747441u, 0x6f69746eu, 0x79614c6eu, 0x5074756fu, 0x6d617261u, 0x00000073u,
++    0x00050006u, 0x0000000fu, 0x00000000u, 0x5f73686cu, 0x0000006du, 0x00060006u,
++    0x0000000fu, 0x00000001u, 0x7074756fu, 0x6e5f7475u, 0x00000000u, 0x00050006u,
++    0x0000000fu, 0x00000002u, 0x5f73686cu, 0x0000006bu, 0x00050006u, 0x0000000fu,
++    0x00000003u, 0x64616568u, 0x00000073u, 0x00050006u, 0x0000000fu, 0x00000004u,
++    0x70616873u, 0x00615f65u, 0x00050006u, 0x0000000fu, 0x00000005u, 0x70616873u,
++    0x006b5f65u, 0x00060006u, 0x0000000fu, 0x00000006u, 0x6d726570u, 0x6e696b5fu,
++    0x00000064u, 0x00040005u, 0x00000011u, 0x61726170u, 0x0000736du, 0x00030005u,
++    0x00000042u, 0x0000006eu, 0x00080005u, 0x00000045u, 0x475f6c67u, 0x61626f6cu,
++    0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00030005u, 0x00000049u,
++    0x0000006du, 0x00030005u, 0x0000004du, 0x00000068u, 0x00050005u, 0x00000054u,
++    0x63746162u, 0x6e695f68u, 0x00786564u, 0x00040005u, 0x0000006du, 0x75736572u,
++    0x0000746cu, 0x00030005u, 0x0000006fu, 0x0000006bu, 0x00050005u, 0x0000007au,
++    0x5f73686cu, 0x65646e69u, 0x00000078u, 0x00040005u, 0x0000008bu, 0x6e695f62u,
++    0x00786564u, 0x00040005u, 0x0000008cu, 0x61726170u, 0x0000006du, 0x00040005u,
++    0x0000008eu, 0x61726170u, 0x0000006du, 0x00040005u, 0x00000090u, 0x61726170u,
++    0x0000006du, 0x00040005u, 0x00000092u, 0x61726170u, 0x0000006du, 0x00050005u,
++    0x00000096u, 0x6f745341u, 0x65676172u, 0x00000000u, 0x00040006u, 0x00000096u,
++    0x00000000u, 0x00000061u, 0x00040005u, 0x00000098u, 0x5f73686cu, 0x00667562u,
++    0x00050005u, 0x0000009eu, 0x6f745342u, 0x65676172u, 0x00000000u, 0x00040006u,
++    0x0000009eu, 0x00000000u, 0x00000062u, 0x00040005u, 0x000000a0u, 0x5f637273u,
++    0x00667562u, 0x00050005u, 0x000000a9u, 0x5f74756fu, 0x65646e69u, 0x00000078u,
++    0x00050005u, 0x000000bbu, 0x6f745359u, 0x65676172u, 0x00000000u, 0x00040006u,
++    0x000000bbu, 0x00000000u, 0x00000079u, 0x00040005u, 0x000000bdu, 0x75625f79u,
++    0x00000066u, 0x00030047u, 0x0000000fu, 0x00000002u, 0x00050048u, 0x0000000fu,
++    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x0000000fu, 0x00000001u,
++    0x00000023u, 0x00000004u, 0x00050048u, 0x0000000fu, 0x00000002u, 0x00000023u,
++    0x00000008u, 0x00050048u, 0x0000000fu, 0x00000003u, 0x00000023u, 0x0000000cu,
++    0x00050048u, 0x0000000fu, 0x00000004u, 0x00000023u, 0x00000010u, 0x00050048u,
++    0x0000000fu, 0x00000005u, 0x00000023u, 0x00000014u, 0x00050048u, 0x0000000fu,
++    0x00000006u, 0x00000023u, 0x00000018u, 0x00040047u, 0x00000045u, 0x0000000bu,
++    0x0000001cu, 0x00040047u, 0x00000095u, 0x00000006u, 0x00000004u, 0x00030047u,
++    0x00000096u, 0x00000003u, 0x00040048u, 0x00000096u, 0x00000000u, 0x00000018u,
++    0x00050048u, 0x00000096u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u,
++    0x00000098u, 0x00000018u, 0x00040047u, 0x00000098u, 0x00000021u, 0x00000000u,
++    0x00040047u, 0x00000098u, 0x00000022u, 0x00000000u, 0x00040047u, 0x0000009du,
++    0x00000006u, 0x00000004u, 0x00030047u, 0x0000009eu, 0x00000003u, 0x00040048u,
++    0x0000009eu, 0x00000000u, 0x00000018u, 0x00050048u, 0x0000009eu, 0x00000000u,
++    0x00000023u, 0x00000000u, 0x00030047u, 0x000000a0u, 0x00000018u, 0x00040047u,
++    0x000000a0u, 0x00000021u, 0x00000001u, 0x00040047u, 0x000000a0u, 0x00000022u,
++    0x00000000u, 0x00040047u, 0x000000bau, 0x00000006u, 0x00000004u, 0x00030047u,
++    0x000000bbu, 0x00000003u, 0x00050048u, 0x000000bbu, 0x00000000u, 0x00000023u,
++    0x00000000u, 0x00040047u, 0x000000bdu, 0x00000021u, 0x00000002u, 0x00040047u,
++    0x000000bdu, 0x00000022u, 0x00000000u, 0x00040047u, 0x000000c2u, 0x0000000bu,
++    0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
++    0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040020u, 0x00000007u,
++    0x00000007u, 0x00000006u, 0x00070021u, 0x00000008u, 0x00000006u, 0x00000007u,
++    0x00000007u, 0x00000007u, 0x00000007u, 0x0009001eu, 0x0000000fu, 0x00000006u,
++    0x00000006u, 0x00000006u, 0x00000006u, 0x00000006u, 0x00000006u, 0x00000006u,
++    0x00040020u, 0x00000010u, 0x00000009u, 0x0000000fu, 0x0004003bu, 0x00000010u,
++    0x00000011u, 0x00000009u, 0x00040015u, 0x00000012u, 0x00000020u, 0x00000001u,
++    0x0004002bu, 0x00000012u, 0x00000013u, 0x00000006u, 0x00040020u, 0x00000014u,
++    0x00000009u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x00000017u, 0x00000000u,
++    0x00020014u, 0x00000018u, 0x0004002bu, 0x00000012u, 0x0000001du, 0x00000004u,
++    0x0004002bu, 0x00000012u, 0x00000023u, 0x00000003u, 0x0004002bu, 0x00000012u,
++    0x00000029u, 0x00000005u, 0x00040017u, 0x00000043u, 0x00000006u, 0x00000003u,
++    0x00040020u, 0x00000044u, 0x00000001u, 0x00000043u, 0x0004003bu, 0x00000044u,
++    0x00000045u, 0x00000001u, 0x00040020u, 0x00000046u, 0x00000001u, 0x00000006u,
++    0x0004002bu, 0x00000006u, 0x0000004au, 0x00000001u, 0x0004002bu, 0x00000006u,
++    0x0000004eu, 0x00000002u, 0x0004002bu, 0x00000012u, 0x0000005bu, 0x00000001u,
++    0x0004002bu, 0x00000012u, 0x00000063u, 0x00000000u, 0x00030016u, 0x0000006bu,
++    0x00000020u, 0x00040020u, 0x0000006cu, 0x00000007u, 0x0000006bu, 0x0004002bu,
++    0x0000006bu, 0x0000006eu, 0x00000000u, 0x0004002bu, 0x00000012u, 0x00000076u,
++    0x00000002u, 0x0003001du, 0x00000095u, 0x0000006bu, 0x0003001eu, 0x00000096u,
++    0x00000095u, 0x00040020u, 0x00000097u, 0x00000002u, 0x00000096u, 0x0004003bu,
++    0x00000097u, 0x00000098u, 0x00000002u, 0x00040020u, 0x0000009au, 0x00000002u,
++    0x0000006bu, 0x0003001du, 0x0000009du, 0x0000006bu, 0x0003001eu, 0x0000009eu,
++    0x0000009du, 0x00040020u, 0x0000009fu, 0x00000002u, 0x0000009eu, 0x0004003bu,
++    0x0000009fu, 0x000000a0u, 0x00000002u, 0x0003001du, 0x000000bau, 0x0000006bu,
++    0x0003001eu, 0x000000bbu, 0x000000bau, 0x00040020u, 0x000000bcu, 0x00000002u,
++    0x000000bbu, 0x0004003bu, 0x000000bcu, 0x000000bdu, 0x00000002u, 0x0004002bu,
++    0x00000006u, 0x000000c1u, 0x00000010u, 0x0006002cu, 0x00000043u, 0x000000c2u,
++    0x000000c1u, 0x000000c1u, 0x0000004au, 0x00050036u, 0x00000002u, 0x00000004u,
++    0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000007u,
++    0x00000042u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000049u, 0x00000007u,
++    0x0004003bu, 0x00000007u, 0x0000004du, 0x00000007u, 0x0004003bu, 0x00000007u,
++    0x00000054u, 0x00000007u, 0x0004003bu, 0x0000006cu, 0x0000006du, 0x00000007u,
++    0x0004003bu, 0x00000007u, 0x0000006fu, 0x00000007u, 0x0004003bu, 0x00000007u,
++    0x0000007au, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000008bu, 0x00000007u,
++    0x0004003bu, 0x00000007u, 0x0000008cu, 0x00000007u, 0x0004003bu, 0x00000007u,
++    0x0000008eu, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000090u, 0x00000007u,
++    0x0004003bu, 0x00000007u, 0x00000092u, 0x00000007u, 0x0004003bu, 0x00000007u,
++    0x000000a9u, 0x00000007u, 0x00050041u, 0x00000046u, 0x00000047u, 0x00000045u,
++    0x00000017u, 0x0004003du, 0x00000006u, 0x00000048u, 0x00000047u, 0x0003003eu,
++    0x00000042u, 0x00000048u, 0x00050041u, 0x00000046u, 0x0000004bu, 0x00000045u,
++    0x0000004au, 0x0004003du, 0x00000006u, 0x0000004cu, 0x0000004bu, 0x0003003eu,
++    0x00000049u, 0x0000004cu, 0x00050041u, 0x00000046u, 0x0000004fu, 0x00000045u,
++    0x0000004eu, 0x0004003du, 0x00000006u, 0x00000050u, 0x0000004fu, 0x00050041u,
++    0x00000014u, 0x00000051u, 0x00000011u, 0x00000023u, 0x0004003du, 0x00000006u,
++    0x00000052u, 0x00000051u, 0x00050089u, 0x00000006u, 0x00000053u, 0x00000050u,
++    0x00000052u, 0x0003003eu, 0x0000004du, 0x00000053u, 0x00050041u, 0x00000046u,
++    0x00000055u, 0x00000045u, 0x0000004eu, 0x0004003du, 0x00000006u, 0x00000056u,
++    0x00000055u, 0x00050041u, 0x00000014u, 0x00000057u, 0x00000011u, 0x00000023u,
++    0x0004003du, 0x00000006u, 0x00000058u, 0x00000057u, 0x00050086u, 0x00000006u,
++    0x00000059u, 0x00000056u, 0x00000058u, 0x0003003eu, 0x00000054u, 0x00000059u,
++    0x0004003du, 0x00000006u, 0x0000005au, 0x00000042u, 0x00050041u, 0x00000014u,
++    0x0000005cu, 0x00000011u, 0x0000005bu, 0x0004003du, 0x00000006u, 0x0000005du,
++    0x0000005cu, 0x000500aeu, 0x00000018u, 0x0000005eu, 0x0000005au, 0x0000005du,
++    0x000400a8u, 0x00000018u, 0x0000005fu, 0x0000005eu, 0x000300f7u, 0x00000061u,
++    0x00000000u, 0x000400fau, 0x0000005fu, 0x00000060u, 0x00000061u, 0x000200f8u,
++    0x00000060u, 0x0004003du, 0x00000006u, 0x00000062u, 0x00000049u, 0x00050041u,
++    0x00000014u, 0x00000064u, 0x00000011u, 0x00000063u, 0x0004003du, 0x00000006u,
++    0x00000065u, 0x00000064u, 0x000500aeu, 0x00000018u, 0x00000066u, 0x00000062u,
++    0x00000065u, 0x000200f9u, 0x00000061u, 0x000200f8u, 0x00000061u, 0x000700f5u,
++    0x00000018u, 0x00000067u, 0x0000005eu, 0x00000005u, 0x00000066u, 0x00000060u,
++    0x000300f7u, 0x00000069u, 0x00000000u, 0x000400fau, 0x00000067u, 0x00000068u,
++    0x00000069u, 0x000200f8u, 0x00000068u, 0x000100fdu, 0x000200f8u, 0x00000069u,
++    0x0003003eu, 0x0000006du, 0x0000006eu, 0x0003003eu, 0x0000006fu, 0x00000017u,
++    0x000200f9u, 0x00000070u, 0x000200f8u, 0x00000070u, 0x000400f6u, 0x00000072u,
++    0x00000073u, 0x00000000u, 0x000200f9u, 0x00000074u, 0x000200f8u, 0x00000074u,
++    0x0004003du, 0x00000006u, 0x00000075u, 0x0000006fu, 0x00050041u, 0x00000014u,
++    0x00000077u, 0x00000011u, 0x00000076u, 0x0004003du, 0x00000006u, 0x00000078u,
++    0x00000077u, 0x000500b0u, 0x00000018u, 0x00000079u, 0x00000075u, 0x00000078u,
++    0x000400fau, 0x00000079u, 0x00000071u, 0x00000072u, 0x000200f8u, 0x00000071u,
++    0x0004003du, 0x00000006u, 0x0000007bu, 0x00000054u, 0x00050041u, 0x00000014u,
++    0x0000007cu, 0x00000011u, 0x00000023u, 0x0004003du, 0x00000006u, 0x0000007du,
++    0x0000007cu, 0x00050084u, 0x00000006u, 0x0000007eu, 0x0000007bu, 0x0000007du,
++    0x0004003du, 0x00000006u, 0x0000007fu, 0x0000004du, 0x00050080u, 0x00000006u,
++    0x00000080u, 0x0000007eu, 0x0000007fu, 0x00050041u, 0x00000014u, 0x00000081u,
++    0x00000011u, 0x00000063u, 0x0004003du, 0x00000006u, 0x00000082u, 0x00000081u,
++    0x00050084u, 0x00000006u, 0x00000083u, 0x00000080u, 0x00000082u, 0x0004003du,
++    0x00000006u, 0x00000084u, 0x00000049u, 0x00050080u, 0x00000006u, 0x00000085u,
++    0x00000083u, 0x00000084u, 0x00050041u, 0x00000014u, 0x00000086u, 0x00000011u,
++    0x00000076u, 0x0004003du, 0x00000006u, 0x00000087u, 0x00000086u, 0x00050084u,
++    0x00000006u, 0x00000088u, 0x00000085u, 0x00000087u, 0x0004003du, 0x00000006u,
++    0x00000089u, 0x0000006fu, 0x00050080u, 0x00000006u, 0x0000008au, 0x00000088u,
++    0x00000089u, 0x0003003eu, 0x0000007au, 0x0000008au, 0x0004003du, 0x00000006u,
++    0x0000008du, 0x00000054u, 0x0003003eu, 0x0000008cu, 0x0000008du, 0x0004003du,
++    0x00000006u, 0x0000008fu, 0x0000004du, 0x0003003eu, 0x0000008eu, 0x0000008fu,
++    0x0004003du, 0x00000006u, 0x00000091u, 0x00000042u, 0x0003003eu, 0x00000090u,
++    0x00000091u, 0x0004003du, 0x00000006u, 0x00000093u, 0x0000006fu, 0x0003003eu,
++    0x00000092u, 0x00000093u, 0x00080039u, 0x00000006u, 0x00000094u, 0x0000000du,
++    0x0000008cu, 0x0000008eu, 0x00000090u, 0x00000092u, 0x0003003eu, 0x0000008bu,
++    0x00000094u, 0x0004003du, 0x00000006u, 0x00000099u, 0x0000007au, 0x00060041u,
++    0x0000009au, 0x0000009bu, 0x00000098u, 0x00000063u, 0x00000099u, 0x0004003du,
++    0x0000006bu, 0x0000009cu, 0x0000009bu, 0x0004003du, 0x00000006u, 0x000000a1u,
++    0x0000008bu, 0x00060041u, 0x0000009au, 0x000000a2u, 0x000000a0u, 0x00000063u,
++    0x000000a1u, 0x0004003du, 0x0000006bu, 0x000000a3u, 0x000000a2u, 0x00050085u,
++    0x0000006bu, 0x000000a4u, 0x0000009cu, 0x000000a3u, 0x0004003du, 0x0000006bu,
++    0x000000a5u, 0x0000006du, 0x00050081u, 0x0000006bu, 0x000000a6u, 0x000000a5u,
++    0x000000a4u, 0x0003003eu, 0x0000006du, 0x000000a6u, 0x000200f9u, 0x00000073u,
++    0x000200f8u, 0x00000073u, 0x0004003du, 0x00000006u, 0x000000a7u, 0x0000006fu,
++    0x00050080u, 0x00000006u, 0x000000a8u, 0x000000a7u, 0x0000005bu, 0x0003003eu,
++    0x0000006fu, 0x000000a8u, 0x000200f9u, 0x00000070u, 0x000200f8u, 0x00000072u,
++    0x0004003du, 0x00000006u, 0x000000aau, 0x00000054u, 0x00050041u, 0x00000014u,
++    0x000000abu, 0x00000011u, 0x00000023u, 0x0004003du, 0x00000006u, 0x000000acu,
++    0x000000abu, 0x00050084u, 0x00000006u, 0x000000adu, 0x000000aau, 0x000000acu,
++    0x0004003du, 0x00000006u, 0x000000aeu, 0x0000004du, 0x00050080u, 0x00000006u,
++    0x000000afu, 0x000000adu, 0x000000aeu, 0x00050041u, 0x00000014u, 0x000000b0u,
++    0x00000011u, 0x00000063u, 0x0004003du, 0x00000006u, 0x000000b1u, 0x000000b0u,
++    0x00050084u, 0x00000006u, 0x000000b2u, 0x000000afu, 0x000000b1u, 0x0004003du,
++    0x00000006u, 0x000000b3u, 0x00000049u, 0x00050080u, 0x00000006u, 0x000000b4u,
++    0x000000b2u, 0x000000b3u, 0x00050041u, 0x00000014u, 0x000000b5u, 0x00000011u,
++    0x0000005bu, 0x0004003du, 0x00000006u, 0x000000b6u, 0x000000b5u, 0x00050084u,
++    0x00000006u, 0x000000b7u, 0x000000b4u, 0x000000b6u, 0x0004003du, 0x00000006u,
++    0x000000b8u, 0x00000042u, 0x00050080u, 0x00000006u, 0x000000b9u, 0x000000b7u,
++    0x000000b8u, 0x0003003eu, 0x000000a9u, 0x000000b9u, 0x0004003du, 0x00000006u,
++    0x000000beu, 0x000000a9u, 0x0004003du, 0x0000006bu, 0x000000bfu, 0x0000006du,
++    0x00060041u, 0x0000009au, 0x000000c0u, 0x000000bdu, 0x00000063u, 0x000000beu,
++    0x0003003eu, 0x000000c0u, 0x000000bfu, 0x000100fdu, 0x00010038u, 0x00050036u,
++    0x00000006u, 0x0000000du, 0x00000000u, 0x00000008u, 0x00030037u, 0x00000007u,
++    0x00000009u, 0x00030037u, 0x00000007u, 0x0000000au, 0x00030037u, 0x00000007u,
++    0x0000000bu, 0x00030037u, 0x00000007u, 0x0000000cu, 0x000200f8u, 0x0000000eu,
++    0x00050041u, 0x00000014u, 0x00000015u, 0x00000011u, 0x00000013u, 0x0004003du,
++    0x00000006u, 0x00000016u, 0x00000015u, 0x000500aau, 0x00000018u, 0x00000019u,
++    0x00000016u, 0x00000017u, 0x000300f7u, 0x0000001bu, 0x00000000u, 0x000400fau,
++    0x00000019u, 0x0000001au, 0x0000001bu, 0x000200f8u, 0x0000001au, 0x0004003du,
++    0x00000006u, 0x0000001cu, 0x00000009u, 0x00050041u, 0x00000014u, 0x0000001eu,
++    0x00000011u, 0x0000001du, 0x0004003du, 0x00000006u, 0x0000001fu, 0x0000001eu,
++    0x00050084u, 0x00000006u, 0x00000020u, 0x0000001cu, 0x0000001fu, 0x0004003du,
++    0x00000006u, 0x00000021u, 0x0000000bu, 0x00050080u, 0x00000006u, 0x00000022u,
++    0x00000020u, 0x00000021u, 0x00050041u, 0x00000014u, 0x00000024u, 0x00000011u,
++    0x00000023u, 0x0004003du, 0x00000006u, 0x00000025u, 0x00000024u, 0x00050084u,
++    0x00000006u, 0x00000026u, 0x00000022u, 0x00000025u, 0x0004003du, 0x00000006u,
++    0x00000027u, 0x0000000au, 0x00050080u, 0x00000006u, 0x00000028u, 0x00000026u,
++    0x00000027u, 0x00050041u, 0x00000014u, 0x0000002au, 0x00000011u, 0x00000029u,
++    0x0004003du, 0x00000006u, 0x0000002bu, 0x0000002au, 0x00050084u, 0x00000006u,
++    0x0000002cu, 0x00000028u, 0x0000002bu, 0x0004003du, 0x00000006u, 0x0000002du,
++    0x0000000cu, 0x00050080u, 0x00000006u, 0x0000002eu, 0x0000002cu, 0x0000002du,
++    0x000200feu, 0x0000002eu, 0x000200f8u, 0x0000001bu, 0x0004003du, 0x00000006u,
++    0x00000030u, 0x00000009u, 0x00050041u, 0x00000014u, 0x00000031u, 0x00000011u,
++    0x0000001du, 0x0004003du, 0x00000006u, 0x00000032u, 0x00000031u, 0x00050084u,
++    0x00000006u, 0x00000033u, 0x00000030u, 0x00000032u, 0x0004003du, 0x00000006u,
++    0x00000034u, 0x0000000cu, 0x00050080u, 0x00000006u, 0x00000035u, 0x00000033u,
++    0x00000034u, 0x00050041u, 0x00000014u, 0x00000036u, 0x00000011u, 0x00000023u,
++    0x0004003du, 0x00000006u, 0x00000037u, 0x00000036u, 0x00050084u, 0x00000006u,
++    0x00000038u, 0x00000035u, 0x00000037u, 0x0004003du, 0x00000006u, 0x00000039u,
++    0x0000000au, 0x00050080u, 0x00000006u, 0x0000003au, 0x00000038u, 0x00000039u,
++    0x00050041u, 0x00000014u, 0x0000003bu, 0x00000011u, 0x00000029u, 0x0004003du,
++    0x00000006u, 0x0000003cu, 0x0000003bu, 0x00050084u, 0x00000006u, 0x0000003du,
++    0x0000003au, 0x0000003cu, 0x0004003du, 0x00000006u, 0x0000003eu, 0x0000000bu,
++    0x00050080u, 0x00000006u, 0x0000003fu, 0x0000003du, 0x0000003eu, 0x000200feu,
++    0x0000003fu, 0x00010038u,
++};

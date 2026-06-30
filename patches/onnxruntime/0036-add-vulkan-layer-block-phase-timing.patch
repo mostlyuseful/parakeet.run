@@ -1,0 +1,103 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index 72225af..790ad1c 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -217,6 +217,42 @@ void AppendVulkanDeferredWaitTiming(int64_t wait_us) {
+       << "}\n";
+ }
+ 
++void AppendVulkanHostPhaseTiming(const char* op,
++                                 int64_t elements,
++                                 int64_t input_bytes,
++                                 int64_t output_bytes,
++                                 int64_t total_us) {
++  const char* path = VulkanPhaseTimingPath();
++  if (path == nullptr) {
++    return;
++  }
++
++  std::lock_guard<std::mutex> lock(VulkanResidencyTraceMutex());
++  std::ofstream out(path, std::ios::app);
++  if (!out) {
++    return;
++  }
++  out << "{\"op\":\"" << op << "\""
++      << ",\"provider\":\"VulkanExecutionProvider\""
++      << ",\"elements\":" << elements
++      << ",\"input_bytes\":" << input_bytes
++      << ",\"output_bytes\":" << output_bytes
++      << ",\"lhs_input_bytes\":0"
++      << ",\"rhs_input_bytes\":0"
++      << ",\"rhs_upload_bytes\":0"
++      << ",\"buffer_us\":0"
++      << ",\"upload_us\":0"
++      << ",\"lhs_upload_us\":0"
++      << ",\"rhs_upload_us\":0"
++      << ",\"setup_us\":" << total_us
++      << ",\"submit_wait_us\":0"
++      << ",\"download_us\":0"
++      << ",\"total_us\":" << total_us
++      << ",\"rhs_upload_skipped\":false"
++      << ",\"host_phase\":true"
++      << "}\n";
++}
++
+ std::optional<VulkanMatMulResidencyEntry> LookupVulkanMatMulResidency(const std::string& tensor_name,
+                                                                        int64_t required_elements) {
+   if (tensor_name.empty() || required_elements <= 0) {
+@@ -1111,32 +1147,50 @@ Status ComputeHostEncoderLayerBlock(const float* x,
+                                     float score_scale,
+                                     concurrency::ThreadPool* thread_pool) {
+   const int64_t rows = batch * sequence_length;
+-  std::vector<float> ff1_residual(static_cast<size_t>(rows * hidden_size));
++  const int64_t tensor_elements = rows * hidden_size;
++  const int64_t tensor_bytes = tensor_elements * static_cast<int64_t>(sizeof(float));
++
++  std::vector<float> ff1_residual(static_cast<size_t>(tensor_elements));
++  const auto ff1_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostFfnResidualBlock(
+       x, norm_ff1_weight, norm_ff1_bias, ff1_linear1_weight, ff1_linear2_weight, ff1_residual.data(), batch,
+       sequence_length, hidden_size, ffn_hidden_size, thread_pool));
++  AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/Ffn1", tensor_elements, tensor_bytes, tensor_bytes,
++                              PhaseMicros(ff1_start, PhaseClock::now()));
+ 
+-  std::vector<float> attention_residual(static_cast<size_t>(rows * hidden_size));
+-  std::vector<float> norm_conv(static_cast<size_t>(rows * hidden_size));
++  std::vector<float> attention_residual(static_cast<size_t>(tensor_elements));
++  std::vector<float> norm_conv(static_cast<size_t>(tensor_elements));
++  const auto attention_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostEncoderAttentionBlockCore(
+       ff1_residual.data(), pos_enc, attn_mask, norm_self_att_weight, norm_self_att_bias, linear_q_weight,
+       linear_k_weight, linear_v_weight, linear_pos_weight, pos_bias_u, pos_bias_v, out_proj_weight,
+       norm_conv_weight, norm_conv_bias, norm_conv.data(), attention_residual.data(), batch, sequence_length,
+       pos_length, hidden_size, num_heads, head_size, score_scale,
+       TensorShape({batch, 1, sequence_length, sequence_length}), thread_pool));
++  AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/Attention", tensor_elements, tensor_bytes, tensor_bytes,
++                              PhaseMicros(attention_start, PhaseClock::now()));
+ 
+-  std::vector<float> conv_residual(static_cast<size_t>(rows * hidden_size));
++  std::vector<float> conv_residual(static_cast<size_t>(tensor_elements));
++  const auto conv_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostConvModuleBlock(
+       norm_conv.data(), attention_residual.data(), conv_mask, conv_pw1_weight, conv_dw_weight, conv_dw_bias,
+       conv_pw2_weight, conv_residual.data(), batch, sequence_length, hidden_size, conv_kernel_size));
++  AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/Conv", tensor_elements, tensor_bytes, tensor_bytes,
++                              PhaseMicros(conv_start, PhaseClock::now()));
+ 
+-  std::vector<float> ff2_residual(static_cast<size_t>(rows * hidden_size));
++  std::vector<float> ff2_residual(static_cast<size_t>(tensor_elements));
++  const auto ff2_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostFfnResidualBlock(
+       conv_residual.data(), norm_ff2_weight, norm_ff2_bias, ff2_linear1_weight, ff2_linear2_weight,
+       ff2_residual.data(), batch, sequence_length, hidden_size, ffn_hidden_size, thread_pool));
++  AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/Ffn2", tensor_elements, tensor_bytes, tensor_bytes,
++                              PhaseMicros(ff2_start, PhaseClock::now()));
+ 
++  const auto norm_out_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(
+       ComputeHostLayerNorm(ff2_residual.data(), norm_out_weight, norm_out_bias, y, rows, hidden_size, 1e-5f));
++  AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/NormOut", tensor_elements, tensor_bytes, tensor_bytes,
++                              PhaseMicros(norm_out_start, PhaseClock::now()));
+   return Status::OK();
+ }
+ 

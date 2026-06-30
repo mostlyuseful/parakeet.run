@@ -1,0 +1,327 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_shared_context.h b/onnxruntime/core/providers/vulkan/vulkan_shared_context.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_shared_context.h
+@@ -0,0 +1,32 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++#include <memory>
++
++#include <vulkan/vulkan.h>
++
++#include "core/common/status.h"
++
++namespace onnxruntime {
++namespace vulkan {
++
++struct VulkanSharedContext final {
++  VulkanSharedContext() = default;
++  VulkanSharedContext(const VulkanSharedContext&) = delete;
++  VulkanSharedContext& operator=(const VulkanSharedContext&) = delete;
++  ~VulkanSharedContext();
++
++  VkInstance instance = VK_NULL_HANDLE;
++  VkPhysicalDevice physical_device = VK_NULL_HANDLE;
++  VkPhysicalDeviceMemoryProperties memory_properties{};
++  uint32_t queue_family_index = 0;
++  VkDevice device = VK_NULL_HANDLE;
++  VkQueue queue = VK_NULL_HANDLE;
++};
++
++Status GetVulkanSharedContext(std::shared_ptr<VulkanSharedContext>& context);
++
++}  // namespace vulkan
++}  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_shared_context.cc b/onnxruntime/core/providers/vulkan/vulkan_shared_context.cc
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_shared_context.cc
+@@ -0,0 +1,119 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#include "core/providers/vulkan/vulkan_shared_context.h"
++
++#include <mutex>
++#include <vector>
++
++#include "core/common/common.h"
++
++namespace onnxruntime {
++namespace vulkan {
++namespace {
++
++#define ORT_RETURN_IF_VK_ERROR(expr, message)                    \
++  do {                                                           \
++    VkResult vk_result = (expr);                                 \
++    if (vk_result != VK_SUCCESS) {                               \
++      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, message,         \
++                             ": VkResult=", vk_result);          \
++    }                                                            \
++  } while (false)
++
++Status InitializeSharedContext(VulkanSharedContext& context) {
++  VkApplicationInfo app_info{};
++  app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
++  app_info.pApplicationName = "onnxruntime-vulkan-shared";
++  app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
++  app_info.pEngineName = "onnxruntime";
++  app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
++  app_info.apiVersion = VK_API_VERSION_1_0;
++
++  VkInstanceCreateInfo instance_info{};
++  instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
++  instance_info.pApplicationInfo = &app_info;
++  ORT_RETURN_IF_VK_ERROR(vkCreateInstance(&instance_info, nullptr, &context.instance),
++                         "Vulkan shared context failed to create Vulkan instance");
++
++  uint32_t device_count = 0;
++  ORT_RETURN_IF_VK_ERROR(vkEnumeratePhysicalDevices(context.instance, &device_count, nullptr),
++                         "Vulkan shared context failed to enumerate physical devices");
++  if (device_count == 0) {
++    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan shared context found no physical devices");
++  }
++
++  std::vector<VkPhysicalDevice> devices(device_count);
++  ORT_RETURN_IF_VK_ERROR(vkEnumeratePhysicalDevices(context.instance, &device_count, devices.data()),
++                         "Vulkan shared context failed to read physical device handles");
++
++  for (VkPhysicalDevice device : devices) {
++    uint32_t queue_family_count = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(device, &queue_family_count, nullptr);
++    std::vector<VkQueueFamilyProperties> queue_families(queue_family_count);
++    vkGetPhysicalDeviceQueueFamilyProperties(device, &queue_family_count, queue_families.data());
++    for (uint32_t i = 0; i < queue_family_count; ++i) {
++      if ((queue_families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
++        context.physical_device = device;
++        context.queue_family_index = i;
++        vkGetPhysicalDeviceMemoryProperties(context.physical_device, &context.memory_properties);
++        break;
++      }
++    }
++    if (context.physical_device != VK_NULL_HANDLE) {
++      break;
++    }
++  }
++
++  if (context.physical_device == VK_NULL_HANDLE) {
++    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Vulkan shared context found no compute-capable queue family");
++  }
++
++  const float queue_priority = 1.0f;
++  VkDeviceQueueCreateInfo queue_info{};
++  queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
++  queue_info.queueFamilyIndex = context.queue_family_index;
++  queue_info.queueCount = 1;
++  queue_info.pQueuePriorities = &queue_priority;
++
++  VkDeviceCreateInfo device_info{};
++  device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
++  device_info.queueCreateInfoCount = 1;
++  device_info.pQueueCreateInfos = &queue_info;
++  ORT_RETURN_IF_VK_ERROR(vkCreateDevice(context.physical_device, &device_info, nullptr, &context.device),
++                         "Vulkan shared context failed to create logical device");
++  vkGetDeviceQueue(context.device, context.queue_family_index, 0, &context.queue);
++  return Status::OK();
++}
++
++}  // namespace
++
++VulkanSharedContext::~VulkanSharedContext() {
++  if (device != VK_NULL_HANDLE) {
++    vkDeviceWaitIdle(device);
++    vkDestroyDevice(device, nullptr);
++  }
++  if (instance != VK_NULL_HANDLE) {
++    vkDestroyInstance(instance, nullptr);
++  }
++}
++
++Status GetVulkanSharedContext(std::shared_ptr<VulkanSharedContext>& context) {
++  static std::mutex mutex;
++  static std::weak_ptr<VulkanSharedContext> cached_context;
++
++  std::lock_guard<std::mutex> lock(mutex);
++  context = cached_context.lock();
++  if (context) {
++    return Status::OK();
++  }
++
++  auto candidate = std::make_shared<VulkanSharedContext>();
++  ORT_RETURN_IF_ERROR(InitializeSharedContext(*candidate));
++  cached_context = candidate;
++  context = std::move(candidate);
++  return Status::OK();
++}
++
++}  // namespace vulkan
++}  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+@@ -9,6 +9,7 @@
+ 
+ #include "core/common/status.h"
+ #include "core/providers/vulkan/vulkan_matmul_support.h"
++#include "core/providers/vulkan/vulkan_shared_context.h"
+ 
+ namespace onnxruntime {
+ namespace vulkan {
+@@ -45,6 +46,7 @@
+   Status EnsureDescriptorSet() const;
+   Status EnsureCommandResources() const;
+ 
++  std::shared_ptr<VulkanSharedContext> shared_context_;
+   VkInstance instance_ = VK_NULL_HANDLE;
+   VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+   VkPhysicalDeviceMemoryProperties memory_properties_{};
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+@@ -365,29 +365,18 @@
+     if (descriptor_set_layout_ != VK_NULL_HANDLE) {
+       vkDestroyDescriptorSetLayout(device_, descriptor_set_layout_, nullptr);
+     }
+-    vkDestroyDevice(device_, nullptr);
+-  }
+-  if (instance_ != VK_NULL_HANDLE) {
+-    vkDestroyInstance(instance_, nullptr);
+   }
+ }
+ 
+ Status VulkanMatMulRuntime::Initialize() {
+-  VkApplicationInfo app_info{};
+-  app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+-  app_info.pApplicationName = "onnxruntime-vulkan-matmul";
+-  app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
+-  app_info.pEngineName = "onnxruntime";
+-  app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
+-  app_info.apiVersion = VK_API_VERSION_1_0;
+-
+-  VkInstanceCreateInfo instance_info{};
+-  instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+-  instance_info.pApplicationInfo = &app_info;
+-  ORT_RETURN_IF_VK_ERROR(vkCreateInstance(&instance_info, nullptr, &instance_),
+-                         "Vulkan MatMul failed to create Vulkan instance");
+-
+-  ORT_RETURN_IF_ERROR(PickPhysicalDevice());
++  ORT_RETURN_IF_ERROR(GetVulkanSharedContext(shared_context_));
++  instance_ = shared_context_->instance;
++  physical_device_ = shared_context_->physical_device;
++  memory_properties_ = shared_context_->memory_properties;
++  queue_family_index_ = shared_context_->queue_family_index;
++  device_ = shared_context_->device;
++  queue_ = shared_context_->queue;
++
+   ORT_RETURN_IF_ERROR(CreateDeviceAndQueue());
+   ORT_RETURN_IF_ERROR(CreatePipelineObjects());
+ 
+@@ -425,21 +414,6 @@
+ }
+ 
+ Status VulkanMatMulRuntime::CreateDeviceAndQueue() {
+-  const float queue_priority = 1.0f;
+-  VkDeviceQueueCreateInfo queue_info{};
+-  queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+-  queue_info.queueFamilyIndex = queue_family_index_;
+-  queue_info.queueCount = 1;
+-  queue_info.pQueuePriorities = &queue_priority;
+-
+-  VkDeviceCreateInfo device_info{};
+-  device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+-  device_info.queueCreateInfoCount = 1;
+-  device_info.pQueueCreateInfos = &queue_info;
+-  ORT_RETURN_IF_VK_ERROR(vkCreateDevice(physical_device_, &device_info, nullptr, &device_),
+-                         "Vulkan MatMul failed to create logical device");
+-  vkGetDeviceQueue(device_, queue_family_index_, 0, &queue_);
+-
+   VkCommandPoolCreateInfo command_pool_info{};
+   command_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+   command_pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
+@@ -8,6 +8,7 @@
+ #include <vulkan/vulkan.h>
+ 
+ #include "core/common/status.h"
++#include "core/providers/vulkan/vulkan_shared_context.h"
+ 
+ namespace onnxruntime {
+ namespace vulkan {
+@@ -56,6 +57,7 @@
+   Status EnsureDescriptorSet() const;
+   Status EnsureCommandResources() const;
+ 
++  std::shared_ptr<VulkanSharedContext> shared_context_;
+   VkInstance instance_ = VK_NULL_HANDLE;
+   VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+   VkPhysicalDeviceMemoryProperties memory_properties_{};
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+@@ -360,29 +360,18 @@
+     if (descriptor_set_layout_ != VK_NULL_HANDLE) {
+       vkDestroyDescriptorSetLayout(device_, descriptor_set_layout_, nullptr);
+     }
+-    vkDestroyDevice(device_, nullptr);
+-  }
+-  if (instance_ != VK_NULL_HANDLE) {
+-    vkDestroyInstance(instance_, nullptr);
+   }
+ }
+ 
+ Status VulkanElementwiseRuntime::Initialize() {
+-  VkApplicationInfo app_info{};
+-  app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+-  app_info.pApplicationName = "onnxruntime-vulkan-elementwise";
+-  app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
+-  app_info.pEngineName = "onnxruntime";
+-  app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
+-  app_info.apiVersion = VK_API_VERSION_1_0;
+-
+-  VkInstanceCreateInfo instance_info{};
+-  instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+-  instance_info.pApplicationInfo = &app_info;
+-  ORT_RETURN_IF_VK_ERROR(vkCreateInstance(&instance_info, nullptr, &instance_),
+-                         "Vulkan elementwise failed to create Vulkan instance");
+-
+-  ORT_RETURN_IF_ERROR(PickPhysicalDevice());
++  ORT_RETURN_IF_ERROR(GetVulkanSharedContext(shared_context_));
++  instance_ = shared_context_->instance;
++  physical_device_ = shared_context_->physical_device;
++  memory_properties_ = shared_context_->memory_properties;
++  queue_family_index_ = shared_context_->queue_family_index;
++  device_ = shared_context_->device;
++  queue_ = shared_context_->queue;
++
+   ORT_RETURN_IF_ERROR(CreateDeviceAndQueue());
+   ORT_RETURN_IF_ERROR(CreatePipelineObjects());
+ 
+@@ -420,21 +409,6 @@
+ }
+ 
+ Status VulkanElementwiseRuntime::CreateDeviceAndQueue() {
+-  const float queue_priority = 1.0f;
+-  VkDeviceQueueCreateInfo queue_info{};
+-  queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+-  queue_info.queueFamilyIndex = queue_family_index_;
+-  queue_info.queueCount = 1;
+-  queue_info.pQueuePriorities = &queue_priority;
+-
+-  VkDeviceCreateInfo device_info{};
+-  device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+-  device_info.queueCreateInfoCount = 1;
+-  device_info.pQueueCreateInfos = &queue_info;
+-  ORT_RETURN_IF_VK_ERROR(vkCreateDevice(physical_device_, &device_info, nullptr, &device_),
+-                         "Vulkan elementwise failed to create logical device");
+-  vkGetDeviceQueue(device_, queue_family_index_, 0, &queue_);
+-
+   VkCommandPoolCreateInfo command_pool_info{};
+   command_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+   command_pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;

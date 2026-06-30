@@ -1,0 +1,78 @@
+#version 450
+
+// Row-wise LayerNorm: one workgroup per row, shared-memory reduction.
+// Input:  x [rows][cols]  (row-major, contiguous)
+// Output: y [rows][cols]
+// Params: weight [cols], bias [cols], epsilon, rows, cols
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint rows;
+  uint cols;
+  float epsilon;
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuffer {
+  float x[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer WeightBuffer {
+  float weight[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer BiasBuffer {
+  float bias[];
+};
+
+layout(set = 0, binding = 3, std430) buffer YBuffer {
+  float y[];
+};
+
+shared float s_mean[256];
+shared float s_var[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint cols = params.cols;
+
+  if (row >= params.rows) return;
+
+  float base = float(row * cols);
+
+  // Step 1: compute local sum and sum-of-squares for this thread's portion
+  float local_sum = 0.0;
+  float local_sq = 0.0;
+  for (uint i = tid; i < cols; i += 256) {
+    float v = x[uint(base) + i];
+    local_sum += v;
+    local_sq += v * v;
+  }
+  s_mean[tid] = local_sum;
+  s_var[tid] = local_sq;
+  barrier();
+  memoryBarrierShared();
+
+  // Step 2: parallel reduction for mean and sq-sum
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      s_mean[tid] += s_mean[tid + s];
+      s_var[tid] += s_var[tid + s];
+    }
+    barrier();
+    memoryBarrierShared();
+  }
+
+  float row_mean = s_mean[0] / float(cols);
+  float row_var = s_var[0] / float(cols) - row_mean * row_mean;
+  float inv_std = 1.0 / sqrt(row_var + params.epsilon);
+
+  // Step 3: normalize and scale
+  for (uint i = tid; i < cols; i += 256) {
+    uint idx = uint(base) + i;
+    float v = x[idx];
+    float norm = (v - row_mean) * inv_std;
+    y[idx] = norm * weight[i] + bias[i];
+  }
+}

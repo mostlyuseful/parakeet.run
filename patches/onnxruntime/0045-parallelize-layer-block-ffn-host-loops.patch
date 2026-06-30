@@ -1,0 +1,184 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc	2026-06-08 23:38:47.727591738 +0200
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc	2026-06-08 22:35:40.262036461 +0200
+@@ -805,25 +805,35 @@
+                             float* y,
+                             int64_t rows,
+                             int64_t hidden,
+-                            float epsilon) {
+-  for (int64_t r = 0; r < rows; ++r) {
+-    const int64_t base = r * hidden;
+-    float mean = 0.0f;
+-    for (int64_t c = 0; c < hidden; ++c) {
+-      mean += x[base + c];
+-    }
+-    mean /= static_cast<float>(hidden);
++                            float epsilon,
++                            concurrency::ThreadPool* thread_pool) {
++  const std::ptrdiff_t num_rows = static_cast<std::ptrdiff_t>(rows);
++  concurrency::ThreadPool::TryParallelFor(
++      thread_pool,
++      num_rows,
++      {static_cast<double>(hidden * sizeof(float) * 3),
++       static_cast<double>(hidden * sizeof(float)),
++       static_cast<double>(hidden * 8)},
++      [&](std::ptrdiff_t first, std::ptrdiff_t last) {
++        for (std::ptrdiff_t r = first; r < last; ++r) {
++          const int64_t base = static_cast<int64_t>(r) * hidden;
++          float mean = 0.0f;
++          for (int64_t c = 0; c < hidden; ++c) {
++            mean += x[base + c];
++          }
++          mean /= static_cast<float>(hidden);
+ 
+-    float variance = 0.0f;
+-    for (int64_t c = 0; c < hidden; ++c) {
+-      const float diff = x[base + c] - mean;
+-      variance += diff * diff;
+-    }
+-    const float inv_std = 1.0f / std::sqrt(variance / static_cast<float>(hidden) + epsilon);
+-    for (int64_t c = 0; c < hidden; ++c) {
+-      y[base + c] = (x[base + c] - mean) * inv_std * scale[c] + bias[c];
+-    }
+-  }
++          float variance = 0.0f;
++          for (int64_t c = 0; c < hidden; ++c) {
++            const float diff = x[base + c] - mean;
++            variance += diff * diff;
++          }
++          const float inv_std = 1.0f / std::sqrt(variance / static_cast<float>(hidden) + epsilon);
++          for (int64_t c = 0; c < hidden; ++c) {
++            y[base + c] = (x[base + c] - mean) * inv_std * scale[c] + bias[c];
++          }
++        }
++      });
+   return Status::OK();
+ }
+ 
+@@ -989,7 +999,7 @@
+   std::vector<float> normed(static_cast<size_t>(hidden_elements));
+   const auto norm_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostLayerNorm(
+-      x, norm_self_att_weight, norm_self_att_bias, normed.data(), rows, hidden_size, 1e-5f));
++      x, norm_self_att_weight, norm_self_att_bias, normed.data(), rows, hidden_size, 1e-5f, thread_pool));
+   AppendOptionalVulkanHostPhaseTiming(
+       phase_names != nullptr ? phase_names->norm : nullptr,
+       hidden_elements,
+@@ -1171,7 +1181,7 @@
+   }
+ 
+   ORT_RETURN_IF_ERROR(
+-      ComputeHostLayerNorm(residual.data(), norm_conv_weight, norm_conv_bias, y, rows, hidden_size, 1e-5f));
++      ComputeHostLayerNorm(residual.data(), norm_conv_weight, norm_conv_bias, y, rows, hidden_size, 1e-5f, thread_pool));
+   AppendOptionalVulkanHostPhaseTiming(
+       phase_names != nullptr ? phase_names->residual_norm : nullptr,
+       hidden_elements,
+@@ -1230,11 +1240,23 @@
+                                    int64_t sequence_length,
+                                    int64_t hidden_size,
+                                    int64_t ffn_hidden_size,
+-                                   concurrency::ThreadPool* thread_pool) {
++                                   concurrency::ThreadPool* thread_pool,
++                                   const char* norm_phase = nullptr,
++                                   const char* silu_phase = nullptr,
++                                   const char* residual_phase = nullptr) {
+   const int64_t rows = batch * sequence_length;
+-  std::vector<float> normed(static_cast<size_t>(rows * hidden_size));
++  const int64_t hidden_elements = rows * hidden_size;
++  const int64_t hidden_bytes = hidden_elements * static_cast<int64_t>(sizeof(float));
++  const int64_t ffn_elements = rows * ffn_hidden_size;
++  const int64_t ffn_bytes = ffn_elements * static_cast<int64_t>(sizeof(float));
++
++  std::vector<float> normed(static_cast<size_t>(hidden_elements));
++  const auto norm_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostLayerNorm(
+-      x, norm_weight, norm_bias, normed.data(), rows, hidden_size, 1e-5f));
++      x, norm_weight, norm_bias, normed.data(), rows, hidden_size, 1e-5f, thread_pool));
++  AppendOptionalVulkanHostPhaseTiming(
++      norm_phase, hidden_elements, hidden_bytes, hidden_bytes,
++      PhaseMicros(norm_start, PhaseClock::now()));
+ 
+   const vulkan::VulkanMatMulShape linear1_shape{
+       static_cast<uint32_t>(batch),
+@@ -1251,22 +1273,43 @@
+       {batch, sequence_length, hidden_size},
+   };
+ 
+-  std::vector<float> linear1_output(static_cast<size_t>(rows * ffn_hidden_size));
++  std::vector<float> linear1_output(static_cast<size_t>(ffn_elements));
+   ORT_RETURN_IF_ERROR(ComputeHostMatMul(
+       normed.data(), linear1_weight, linear1_output.data(), linear1_shape, thread_pool));
+ 
+   std::vector<float> silu_output(linear1_output.size());
+-  for (size_t i = 0; i < linear1_output.size(); ++i) {
+-    silu_output[i] = linear1_output[i] * ComputeHostSigmoid(linear1_output[i]);
+-  }
++  const auto silu_start = PhaseClock::now();
++  concurrency::ThreadPool::TryParallelFor(
++      thread_pool,
++      static_cast<std::ptrdiff_t>(linear1_output.size()),
++      {static_cast<double>(sizeof(float)), static_cast<double>(sizeof(float)), 8.0},
++      [&](std::ptrdiff_t first, std::ptrdiff_t last) {
++        for (std::ptrdiff_t i = first; i < last; ++i) {
++          silu_output[static_cast<size_t>(i)] =
++              linear1_output[static_cast<size_t>(i)] * ComputeHostSigmoid(linear1_output[static_cast<size_t>(i)]);
++        }
++      });
++  AppendOptionalVulkanHostPhaseTiming(
++      silu_phase, ffn_elements, ffn_bytes, ffn_bytes,
++      PhaseMicros(silu_start, PhaseClock::now()));
+ 
+-  std::vector<float> linear2_output(static_cast<size_t>(rows * hidden_size));
++  std::vector<float> linear2_output(static_cast<size_t>(hidden_elements));
+   ORT_RETURN_IF_ERROR(ComputeHostMatMul(
+       silu_output.data(), linear2_weight, linear2_output.data(), linear2_shape, thread_pool));
+ 
+-  for (size_t i = 0; i < linear2_output.size(); ++i) {
+-    residual_output[i] = x[i] + linear2_output[i];
+-  }
++  const auto residual_start = PhaseClock::now();
++  concurrency::ThreadPool::TryParallelFor(
++      thread_pool,
++      static_cast<std::ptrdiff_t>(linear2_output.size()),
++      {static_cast<double>(sizeof(float) * 2), static_cast<double>(sizeof(float)), 4.0},
++      [&](std::ptrdiff_t first, std::ptrdiff_t last) {
++        for (std::ptrdiff_t i = first; i < last; ++i) {
++          residual_output[static_cast<size_t>(i)] = x[static_cast<size_t>(i)] + linear2_output[static_cast<size_t>(i)];
++        }
++      });
++  AppendOptionalVulkanHostPhaseTiming(
++      residual_phase, hidden_elements, hidden_bytes * 2, hidden_bytes,
++      PhaseMicros(residual_start, PhaseClock::now()));
+   return Status::OK();
+ }
+ 
+@@ -1474,7 +1517,10 @@
+   const auto ff1_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostFfnResidualBlock(
+       x, norm_ff1_weight, norm_ff1_bias, ff1_linear1_weight, ff1_linear2_weight, ff1_residual.data(), batch,
+-      sequence_length, hidden_size, ffn_hidden_size, thread_pool));
++      sequence_length, hidden_size, ffn_hidden_size, thread_pool,
++      "VulkanEncoderLayerBlock/Ffn1Norm",
++      "VulkanEncoderLayerBlock/Ffn1Silu",
++      "VulkanEncoderLayerBlock/Ffn1Residual"));
+   AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/Ffn1", tensor_elements, tensor_bytes, tensor_bytes,
+                               PhaseMicros(ff1_start, PhaseClock::now()));
+ 
+@@ -1519,13 +1565,16 @@
+   const auto ff2_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(ComputeHostFfnResidualBlock(
+       conv_residual.data(), norm_ff2_weight, norm_ff2_bias, ff2_linear1_weight, ff2_linear2_weight,
+-      ff2_residual.data(), batch, sequence_length, hidden_size, ffn_hidden_size, thread_pool));
++      ff2_residual.data(), batch, sequence_length, hidden_size, ffn_hidden_size, thread_pool,
++      "VulkanEncoderLayerBlock/Ffn2Norm",
++      "VulkanEncoderLayerBlock/Ffn2Silu",
++      "VulkanEncoderLayerBlock/Ffn2Residual"));
+   AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/Ffn2", tensor_elements, tensor_bytes, tensor_bytes,
+                               PhaseMicros(ff2_start, PhaseClock::now()));
+ 
+   const auto norm_out_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(
+-      ComputeHostLayerNorm(ff2_residual.data(), norm_out_weight, norm_out_bias, y, rows, hidden_size, 1e-5f));
++      ComputeHostLayerNorm(ff2_residual.data(), norm_out_weight, norm_out_bias, y, rows, hidden_size, 1e-5f, thread_pool));
+   AppendVulkanHostPhaseTiming("VulkanEncoderLayerBlock/NormOut", tensor_elements, tensor_bytes, tensor_bytes,
+                               PhaseMicros(norm_out_start, PhaseClock::now()));
+   return Status::OK();

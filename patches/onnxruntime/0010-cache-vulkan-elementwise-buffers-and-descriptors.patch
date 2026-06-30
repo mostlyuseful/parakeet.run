@@ -1,0 +1,340 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
+@@ -44,6 +44,12 @@
+   Status PickPhysicalDevice();
+   Status CreateDeviceAndQueue();
+   Status CreatePipelineObjects();
++  Status EnsureHostBuffer(VkDeviceSize size,
++                          VkBuffer& buffer,
++                          VkDeviceMemory& memory,
++                          VkDeviceSize& capacity) const;
++  Status EnsureDescriptorSet() const;
++  Status EnsureCommandResources() const;
+ 
+   VkInstance instance_ = VK_NULL_HANDLE;
+   VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+@@ -56,6 +62,20 @@
+   VkShaderModule shader_module_ = VK_NULL_HANDLE;
+   VkPipeline pipeline_ = VK_NULL_HANDLE;
+   VkCommandPool command_pool_ = VK_NULL_HANDLE;
++
++  mutable VkBuffer a_buffer_ = VK_NULL_HANDLE;
++  mutable VkDeviceMemory a_memory_ = VK_NULL_HANDLE;
++  mutable VkDeviceSize a_capacity_ = 0;
++  mutable VkBuffer b_buffer_ = VK_NULL_HANDLE;
++  mutable VkDeviceMemory b_memory_ = VK_NULL_HANDLE;
++  mutable VkDeviceSize b_capacity_ = 0;
++  mutable VkBuffer y_buffer_ = VK_NULL_HANDLE;
++  mutable VkDeviceMemory y_memory_ = VK_NULL_HANDLE;
++  mutable VkDeviceSize y_capacity_ = 0;
++  mutable VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
++  mutable VkDescriptorSet descriptor_set_ = VK_NULL_HANDLE;
++  mutable VkCommandBuffer command_buffer_ = VK_NULL_HANDLE;
++  mutable VkFence fence_ = VK_NULL_HANDLE;
+ };
+ 
+ }  // namespace vulkan
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+@@ -239,21 +239,21 @@
+   return Status::OK();
+ }
+ 
+-Status CopyToBuffer(VkDevice device, const void* src, VkDeviceSize size, const ScopedBuffer& dst) {
++Status CopyToBuffer(VkDevice device, const void* src, VkDeviceSize size, VkDeviceMemory dst_memory) {
+   void* mapped = nullptr;
+-  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, dst.memory, 0, size, 0, &mapped),
++  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, dst_memory, 0, size, 0, &mapped),
+                          "Vulkan elementwise failed to map input buffer");
+   std::memcpy(mapped, src, static_cast<size_t>(size));
+-  vkUnmapMemory(device, dst.memory);
+-  return Status::OK();
+-}
+-
+-Status CopyFromBuffer(VkDevice device, const ScopedBuffer& src, VkDeviceSize size, void* dst) {
++  vkUnmapMemory(device, dst_memory);
++  return Status::OK();
++}
++
++Status CopyFromBuffer(VkDevice device, VkDeviceMemory src_memory, VkDeviceSize size, void* dst) {
+   void* mapped = nullptr;
+-  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, src.memory, 0, size, 0, &mapped),
++  ORT_RETURN_IF_VK_ERROR(vkMapMemory(device, src_memory, 0, size, 0, &mapped),
+                          "Vulkan elementwise failed to map output buffer");
+   std::memcpy(dst, mapped, static_cast<size_t>(size));
+-  vkUnmapMemory(device, src.memory);
++  vkUnmapMemory(device, src_memory);
+   return Status::OK();
+ }
+ 
+@@ -269,6 +269,33 @@
+ VulkanElementwiseRuntime::~VulkanElementwiseRuntime() {
+   if (device_ != VK_NULL_HANDLE) {
+     vkDeviceWaitIdle(device_);
++    if (fence_ != VK_NULL_HANDLE) {
++      vkDestroyFence(device_, fence_, nullptr);
++    }
++    if (command_buffer_ != VK_NULL_HANDLE) {
++      vkFreeCommandBuffers(device_, command_pool_, 1, &command_buffer_);
++    }
++    if (descriptor_pool_ != VK_NULL_HANDLE) {
++      vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr);
++    }
++    if (a_buffer_ != VK_NULL_HANDLE) {
++      vkDestroyBuffer(device_, a_buffer_, nullptr);
++    }
++    if (a_memory_ != VK_NULL_HANDLE) {
++      vkFreeMemory(device_, a_memory_, nullptr);
++    }
++    if (b_buffer_ != VK_NULL_HANDLE) {
++      vkDestroyBuffer(device_, b_buffer_, nullptr);
++    }
++    if (b_memory_ != VK_NULL_HANDLE) {
++      vkFreeMemory(device_, b_memory_, nullptr);
++    }
++    if (y_buffer_ != VK_NULL_HANDLE) {
++      vkDestroyBuffer(device_, y_buffer_, nullptr);
++    }
++    if (y_memory_ != VK_NULL_HANDLE) {
++      vkFreeMemory(device_, y_memory_, nullptr);
++    }
+     if (command_pool_ != VK_NULL_HANDLE) {
+       vkDestroyCommandPool(device_, command_pool_, nullptr);
+     }
+@@ -422,6 +449,79 @@
+   return Status::OK();
+ }
+ 
++Status VulkanElementwiseRuntime::EnsureHostBuffer(VkDeviceSize size,
++                                                  VkBuffer& buffer,
++                                                  VkDeviceMemory& memory,
++                                                  VkDeviceSize& capacity) const {
++  if (capacity >= size && buffer != VK_NULL_HANDLE && memory != VK_NULL_HANDLE) {
++    return Status::OK();
++  }
++  if (buffer != VK_NULL_HANDLE) {
++    vkDestroyBuffer(device_, buffer, nullptr);
++    buffer = VK_NULL_HANDLE;
++  }
++  if (memory != VK_NULL_HANDLE) {
++    vkFreeMemory(device_, memory, nullptr);
++    memory = VK_NULL_HANDLE;
++  }
++
++  ScopedBuffer temporary;
++  ORT_RETURN_IF_ERROR(CreateHostBuffer(device_, memory_properties_, size, temporary));
++  buffer = temporary.buffer;
++  memory = temporary.memory;
++  capacity = temporary.size;
++  temporary.buffer = VK_NULL_HANDLE;
++  temporary.memory = VK_NULL_HANDLE;
++  temporary.size = 0;
++  return Status::OK();
++}
++
++Status VulkanElementwiseRuntime::EnsureDescriptorSet() const {
++  if (descriptor_set_ != VK_NULL_HANDLE) {
++    return Status::OK();
++  }
++
++  VkDescriptorPoolSize pool_size{};
++  pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++  pool_size.descriptorCount = 3;
++
++  VkDescriptorPoolCreateInfo pool_info{};
++  pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
++  pool_info.maxSets = 1;
++  pool_info.poolSizeCount = 1;
++  pool_info.pPoolSizes = &pool_size;
++  ORT_RETURN_IF_VK_ERROR(vkCreateDescriptorPool(device_, &pool_info, nullptr, &descriptor_pool_),
++                         "Vulkan elementwise failed to create descriptor pool");
++
++  VkDescriptorSetAllocateInfo set_alloc_info{};
++  set_alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++  set_alloc_info.descriptorPool = descriptor_pool_;
++  set_alloc_info.descriptorSetCount = 1;
++  set_alloc_info.pSetLayouts = &descriptor_set_layout_;
++  ORT_RETURN_IF_VK_ERROR(vkAllocateDescriptorSets(device_, &set_alloc_info, &descriptor_set_),
++                         "Vulkan elementwise failed to allocate descriptor set");
++  return Status::OK();
++}
++
++Status VulkanElementwiseRuntime::EnsureCommandResources() const {
++  if (command_buffer_ == VK_NULL_HANDLE) {
++    VkCommandBufferAllocateInfo command_alloc_info{};
++    command_alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++    command_alloc_info.commandPool = command_pool_;
++    command_alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    command_alloc_info.commandBufferCount = 1;
++    ORT_RETURN_IF_VK_ERROR(vkAllocateCommandBuffers(device_, &command_alloc_info, &command_buffer_),
++                           "Vulkan elementwise failed to allocate command buffer");
++  }
++  if (fence_ == VK_NULL_HANDLE) {
++    VkFenceCreateInfo fence_info{};
++    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++    ORT_RETURN_IF_VK_ERROR(vkCreateFence(device_, &fence_info, nullptr, &fence_),
++                           "Vulkan elementwise failed to create fence");
++  }
++  return Status::OK();
++}
++
+ Status VulkanElementwiseRuntime::Compute(const float* a,
+                                          const float* b,
+                                          float* y,
+@@ -438,64 +538,26 @@
+   const VkDeviceSize b_size = static_cast<VkDeviceSize>(shape.b_size) * sizeof(float);
+   const VkDeviceSize y_size = static_cast<VkDeviceSize>(shape.element_count) * sizeof(float);
+ 
+-  ScopedBuffer a_buffer;
+-  ScopedBuffer b_buffer;
+-  ScopedBuffer y_buffer;
+-  ORT_RETURN_IF_ERROR(CreateHostBuffer(device_, memory_properties_, a_size, a_buffer));
+-  ORT_RETURN_IF_ERROR(CreateHostBuffer(device_, memory_properties_, b_size, b_buffer));
+-  ORT_RETURN_IF_ERROR(CreateHostBuffer(device_, memory_properties_, y_size, y_buffer));
+-  ORT_RETURN_IF_ERROR(CopyToBuffer(device_, a, a_size, a_buffer));
+-  ORT_RETURN_IF_ERROR(CopyToBuffer(device_, b, b_size, b_buffer));
+-
+-  VkDescriptorPoolSize pool_size{};
+-  pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-  pool_size.descriptorCount = 3;
+-
+-  VkDescriptorPoolCreateInfo pool_info{};
+-  pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+-  pool_info.maxSets = 1;
+-  pool_info.poolSizeCount = 1;
+-  pool_info.pPoolSizes = &pool_size;
+-
+-  VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+-  ORT_RETURN_IF_VK_ERROR(vkCreateDescriptorPool(device_, &pool_info, nullptr, &descriptor_pool),
+-                         "Vulkan elementwise failed to create descriptor pool");
+-
+-  VkDescriptorSetAllocateInfo set_alloc_info{};
+-  set_alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+-  set_alloc_info.descriptorPool = descriptor_pool;
+-  set_alloc_info.descriptorSetCount = 1;
+-  set_alloc_info.pSetLayouts = &descriptor_set_layout_;
+-  VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+-  Status status = Status::OK();
+-  VkFence fence = VK_NULL_HANDLE;
+-  VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+-
+-  auto cleanup = [&]() {
+-    if (fence != VK_NULL_HANDLE) {
+-      vkDestroyFence(device_, fence, nullptr);
+-    }
+-    if (command_buffer != VK_NULL_HANDLE) {
+-      vkFreeCommandBuffers(device_, command_pool_, 1, &command_buffer);
+-    }
+-    if (descriptor_pool != VK_NULL_HANDLE) {
+-      vkDestroyDescriptorPool(device_, descriptor_pool, nullptr);
+-    }
+-  };
+-
+-  status = [&]() -> Status {
+-    ORT_RETURN_IF_VK_ERROR(vkAllocateDescriptorSets(device_, &set_alloc_info, &descriptor_set),
+-                           "Vulkan elementwise failed to allocate descriptor set");
+-
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_, a_memory_, a_capacity_));
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_, b_memory_, b_capacity_));
++  ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_, y_memory_, y_capacity_));
++  ORT_RETURN_IF_ERROR(CopyToBuffer(device_, a, a_size, a_memory_));
++  ORT_RETURN_IF_ERROR(CopyToBuffer(device_, b, b_size, b_memory_));
++  ORT_RETURN_IF_ERROR(EnsureDescriptorSet());
++  ORT_RETURN_IF_ERROR(EnsureCommandResources());
++  ORT_RETURN_IF_VK_ERROR(vkResetCommandBuffer(command_buffer_, 0), "Vulkan elementwise failed to reset command buffer");
++  ORT_RETURN_IF_VK_ERROR(vkResetFences(device_, 1, &fence_), "Vulkan elementwise failed to reset fence");
++
++  Status status = [&]() -> Status {
+     std::array<VkDescriptorBufferInfo, 3> buffer_infos{{
+-        {a_buffer.buffer, 0, a_size},
+-        {b_buffer.buffer, 0, b_size},
+-        {y_buffer.buffer, 0, y_size},
++        {a_buffer_, 0, a_size},
++        {b_buffer_, 0, b_size},
++        {y_buffer_, 0, y_size},
+     }};
+     std::array<VkWriteDescriptorSet, 3> writes{};
+     for (uint32_t i = 0; i < writes.size(); ++i) {
+       writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-      writes[i].dstSet = descriptor_set;
++      writes[i].dstSet = descriptor_set_;
+       writes[i].dstBinding = i;
+       writes[i].descriptorCount = 1;
+       writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+@@ -503,28 +565,20 @@
+     }
+     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+ 
+-    VkCommandBufferAllocateInfo command_alloc_info{};
+-    command_alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+-    command_alloc_info.commandPool = command_pool_;
+-    command_alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+-    command_alloc_info.commandBufferCount = 1;
+-    ORT_RETURN_IF_VK_ERROR(vkAllocateCommandBuffers(device_, &command_alloc_info, &command_buffer),
+-                           "Vulkan elementwise failed to allocate command buffer");
+-
+     VkCommandBufferBeginInfo begin_info{};
+     begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+     begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-    ORT_RETURN_IF_VK_ERROR(vkBeginCommandBuffer(command_buffer, &begin_info),
++    ORT_RETURN_IF_VK_ERROR(vkBeginCommandBuffer(command_buffer_, &begin_info),
+                            "Vulkan elementwise failed to begin command buffer");
+ 
+-    vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+-    vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1,
+-                            &descriptor_set, 0, nullptr);
++    vkCmdBindPipeline(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
++    vkCmdBindDescriptorSets(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1,
++                            &descriptor_set_, 0, nullptr);
+     const ElementwisePushConstants push_constants{shape.element_count, shape.a_size, shape.b_size,
+                                                   static_cast<uint32_t>(op)};
+-    vkCmdPushConstants(command_buffer, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++    vkCmdPushConstants(command_buffer_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                        sizeof(push_constants), &push_constants);
+-    vkCmdDispatch(command_buffer, DivRoundUp(shape.element_count, kLocalSizeX), 1, 1);
++    vkCmdDispatch(command_buffer_, DivRoundUp(shape.element_count, kLocalSizeX), 1, 1);
+ 
+     VkBufferMemoryBarrier barrier{};
+     barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+@@ -532,32 +586,26 @@
+     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-    barrier.buffer = y_buffer.buffer;
++    barrier.buffer = y_buffer_;
+     barrier.offset = 0;
+     barrier.size = y_size;
+-    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++    vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                          0, 0, nullptr, 1, &barrier, 0, nullptr);
+ 
+-    ORT_RETURN_IF_VK_ERROR(vkEndCommandBuffer(command_buffer), "Vulkan elementwise failed to end command buffer");
+-
+-    VkFenceCreateInfo fence_info{};
+-    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+-    ORT_RETURN_IF_VK_ERROR(vkCreateFence(device_, &fence_info, nullptr, &fence),
+-                           "Vulkan elementwise failed to create fence");
++    ORT_RETURN_IF_VK_ERROR(vkEndCommandBuffer(command_buffer_), "Vulkan elementwise failed to end command buffer");
+ 
+     VkSubmitInfo submit_info{};
+     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+     submit_info.commandBufferCount = 1;
+-    submit_info.pCommandBuffers = &command_buffer;
+-    ORT_RETURN_IF_VK_ERROR(vkQueueSubmit(queue_, 1, &submit_info, fence),
++    submit_info.pCommandBuffers = &command_buffer_;
++    ORT_RETURN_IF_VK_ERROR(vkQueueSubmit(queue_, 1, &submit_info, fence_),
+                            "Vulkan elementwise failed to submit command buffer");
+-    ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence, VK_TRUE, std::numeric_limits<uint64_t>::max()),
++    ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence_, VK_TRUE, std::numeric_limits<uint64_t>::max()),
+                            "Vulkan elementwise failed while waiting for compute completion");
+ 
+-    return CopyFromBuffer(device_, y_buffer, y_size, y);
++    return CopyFromBuffer(device_, y_memory_, y_size, y);
+   }();
+ 
+-  cleanup();
+   return status;
+ }
+ 

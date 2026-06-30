@@ -1,0 +1,69 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+@@ -207,8 +207,13 @@
+                              uint32_t elements,
+                              VkDeviceSize input_bytes,
+                              VkDeviceSize output_bytes,
++                             VkDeviceSize lhs_input_bytes,
++                             VkDeviceSize rhs_input_bytes,
++                             VkDeviceSize rhs_upload_bytes,
+                              int64_t buffer_us,
+                              int64_t upload_us,
++                             int64_t lhs_upload_us,
++                             int64_t rhs_upload_us,
+                              int64_t setup_us,
+                              int64_t submit_wait_us,
+                              int64_t download_us,
+@@ -229,8 +234,13 @@
+       << ",\"elements\":" << elements
+       << ",\"input_bytes\":" << static_cast<unsigned long long>(input_bytes)
+       << ",\"output_bytes\":" << static_cast<unsigned long long>(output_bytes)
++      << ",\"lhs_input_bytes\":" << static_cast<unsigned long long>(lhs_input_bytes)
++      << ",\"rhs_input_bytes\":" << static_cast<unsigned long long>(rhs_input_bytes)
++      << ",\"rhs_upload_bytes\":" << static_cast<unsigned long long>(rhs_upload_bytes)
+       << ",\"buffer_us\":" << buffer_us
+       << ",\"upload_us\":" << upload_us
++      << ",\"lhs_upload_us\":" << lhs_upload_us
++      << ",\"rhs_upload_us\":" << rhs_upload_us
+       << ",\"setup_us\":" << setup_us
+       << ",\"submit_wait_us\":" << submit_wait_us
+       << ",\"download_us\":" << download_us
+@@ -582,13 +592,21 @@
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_));
+   const auto buffer_done = PhaseClock::now();
+ 
++  const auto lhs_upload_start = PhaseClock::now();
+   ORT_RETURN_IF_ERROR(CopyToBuffer(a, a_size, a_buffer_.mapped));
++  const auto lhs_upload_done = PhaseClock::now();
+   bool rhs_upload_skipped = true;
++  VkDeviceSize rhs_upload_bytes = 0;
++  PhaseTimePoint rhs_upload_start = lhs_upload_done;
++  PhaseTimePoint rhs_upload_done = lhs_upload_done;
+   if (cached_b_ptr_ != b || cached_b_size_ != b_size) {
++    rhs_upload_start = PhaseClock::now();
+     ORT_RETURN_IF_ERROR(CopyToBuffer(b, b_size, b_buffer_.mapped));
++    rhs_upload_done = PhaseClock::now();
+     cached_b_ptr_ = b;
+     cached_b_size_ = b_size;
+     rhs_upload_skipped = false;
++    rhs_upload_bytes = b_size;
+   }
+   const auto upload_done = PhaseClock::now();
+ 
+@@ -667,10 +685,15 @@
+     output_info = {y_buffer_.buffer, y_buffer_.mapped, y_size};
+     AppendVulkanPhaseTiming("MatMul",
+                             shape.batches * shape.m * shape.n,
+-                            a_size + (rhs_upload_skipped ? 0 : b_size),
++                            a_size + rhs_upload_bytes,
+                             y_size,
++                            a_size,
++                            b_size,
++                            rhs_upload_bytes,
+                             PhaseMicros(total_start, buffer_done),
+                             PhaseMicros(buffer_done, upload_done),
++                            PhaseMicros(lhs_upload_start, lhs_upload_done),
++                            PhaseMicros(rhs_upload_start, rhs_upload_done),
+                             PhaseMicros(upload_done, setup_done),
+                             PhaseMicros(setup_done, submit_wait_done),
+                             PhaseMicros(submit_wait_done, download_done),

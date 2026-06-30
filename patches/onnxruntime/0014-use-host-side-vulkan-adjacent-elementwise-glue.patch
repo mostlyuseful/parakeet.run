@@ -1,0 +1,56 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -78,6 +78,35 @@
+   return vulkan::VulkanElementwiseShape{static_cast<uint32_t>(element_count),
+                                         static_cast<uint32_t>(a_size),
+                                         static_cast<uint32_t>(b_size)};
++}
++
++uint32_t ElementwiseInputIndex(uint32_t output_index, uint32_t input_size, uint32_t element_count) {
++  if (input_size == element_count) {
++    return output_index;
++  }
++  if (input_size == 1) {
++    return 0;
++  }
++  return output_index % input_size;
++}
++
++Status ComputeHostElementwise(const float* a,
++                              const float* b,
++                              float* y,
++                              const vulkan::VulkanElementwiseShape& shape,
++                              vulkan::VulkanElementwiseOp op) {
++  for (uint32_t i = 0; i < shape.element_count; ++i) {
++    const float av = a[ElementwiseInputIndex(i, shape.a_size, shape.element_count)];
++    const float bv = b[ElementwiseInputIndex(i, shape.b_size, shape.element_count)];
++    if (op == vulkan::VulkanElementwiseOp::Add) {
++      y[i] = av + bv;
++    } else if (op == vulkan::VulkanElementwiseOp::Mul) {
++      y[i] = av * bv;
++    } else {
++      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "unsupported Vulkan host elementwise op");
++    }
++  }
++  return Status::OK();
+ }
+ 
+ std::vector<int64_t> ReadReshapeShape(const Tensor& shape_tensor, const TensorShape& input_shape, bool allow_zero) {
+@@ -170,11 +199,11 @@
+     auto shape = TryCreateElementwiseShape(a->Shape(), b->Shape(), y->Shape());
+     ORT_RETURN_IF_NOT(shape.has_value(), "Vulkan elementwise could not create supported runtime shape");
+ 
+-    std::lock_guard<std::mutex> lock(runtime_mutex_);
+-    if (!runtime_) {
+-      ORT_RETURN_IF_ERROR(vulkan::VulkanElementwiseRuntime::Create(runtime_));
+-    }
+-    return runtime_->Compute(a->Data<float>(), b->Data<float>(), y->MutableData<float>(), *shape, op_);
++    // Until cross-node device residency exists, projection-adjacent Add/Mul
++    // already receive ORT CPU tensors from the producer MatMul download. Running
++    // these small glue ops on the host avoids an otherwise redundant upload,
++    // queue submit/wait, and download for each elementwise node.
++    return ComputeHostElementwise(a->Data<float>(), b->Data<float>(), y->MutableData<float>(), *shape, op_);
+   }
+ 
+  private:

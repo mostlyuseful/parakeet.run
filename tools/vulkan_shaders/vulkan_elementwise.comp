@@ -1,0 +1,57 @@
+#version 450
+
+// Multi-op elementwise shader: Add (0), Mul (1), Sigmoid (2), GLU (3).
+// GLU: sigmoid(input_a) * input_b  (a=gate, b=act)
+// Sigmoid: sigmoid(input_a), ignores input_b
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint element_count;
+  uint op;  // 0=Add, 1=Mul, 2=Sigmoid, 3=GLU
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer ABuffer {
+  float a[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer BBuffer {
+  float b[];
+};
+
+layout(set = 0, binding = 2, std430) buffer YBuffer {
+  float y[];
+};
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= params.element_count) return;
+
+  float av = a[idx];
+  float bv = b[idx];
+  float result;
+
+  if (params.op == 0u) {
+    result = av + bv;
+  } else if (params.op == 1u) {
+    result = av * bv;
+  } else if (params.op == 2u) {
+    // Sigmoid: numerically stable
+    if (av >= 0.0f) {
+      result = 1.0f / (1.0f + exp(-av));
+    } else {
+      result = exp(av) / (1.0f + exp(av));
+    }
+  } else {
+    // GLU: sigmoid(av) * bv
+    float sig;
+    if (av >= 0.0f) {
+      sig = 1.0f / (1.0f + exp(-av));
+    } else {
+      sig = exp(av) / (1.0f + exp(av));
+    }
+    result = sig * bv;
+  }
+
+  y[idx] = result;
+}

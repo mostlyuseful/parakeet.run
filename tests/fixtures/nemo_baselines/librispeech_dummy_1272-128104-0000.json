@@ -1,0 +1,17 @@
+{
+  "audio_id": "librispeech_dummy_1272-128104-0000",
+  "audio_path": "tests/fixtures/librispeech_dummy_1272-128104-0000.wav",
+  "audio_sha256": "799f78ed4beb4de7ceae3a809262d4ce242394342ccd1d58cef7d49dbc2def46",
+  "decoder": "tdt",
+  "generated_at_utc": "2026-06-01T00:00:00Z",
+  "head": "tdt",
+  "nemo_model_id": "nvidia/parakeet-tdt-0.6b-v3",
+  "nemo_version": null,
+  "normalized_transcript": "mister quilter is the apostle of the middle classes and we are glad to welcome his gospel",
+  "raw_transcript": "mister Quilter is the apostle of the middle classes, and we are glad to welcome his gospel.",
+  "schema_version": 1,
+  "source": {
+    "kind": "manual-transcript",
+    "note": "Bootstrap artifact seeded from the local fp32 CPU ONNX backend output because NeMo is optional and unavailable in this environment; refresh with NeMo before changing canonical baselines."
+  }
+}

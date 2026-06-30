@@ -1,0 +1,42 @@
+#version 450
+
+// GLU with split: input is [T, 2*H] (first half = act, second half = gate).
+// Output is [T, H] = sigmoid(gate) * act.
+// ORT convention: split[0] (indices 0:H) = act, split[1] (indices H:2H) = gate.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint rows;
+  uint cols;  // total cols = 2*H
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuffer {
+  float x[];
+};
+
+layout(set = 0, binding = 1, std430) buffer YBuffer {
+  float y[];
+};
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint H = params.cols / 2u;
+  uint total = params.rows * H;
+  if (idx >= total) return;
+
+  uint row = idx / H;
+  uint col = idx % H;
+
+  float act  = x[row * params.cols + col];  // first H: act (indices 0:H)
+  float gate = x[row * params.cols + col + H];  // second H: gate (indices H:2H)
+
+  // GLU: sigmoid(gate) * act
+  float sig;
+  if (gate >= 0.0f) {
+    sig = 1.0f / (1.0f + exp(-gate));
+  } else {
+    sig = exp(gate) / (1.0f + exp(gate));
+  }
+  y[idx] = sig * act;
+}

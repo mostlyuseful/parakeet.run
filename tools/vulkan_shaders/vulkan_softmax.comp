@@ -1,0 +1,93 @@
+#version 450
+
+// Row-wise softmax with optional masking.
+// Input:  x [rows][cols] (row-major)
+// Mask:   mask [rows][cols] (optional, binding=2; 0=valid, 1=masked)
+// Output: y [rows][cols]
+// Push constants: rows, cols, mask_fill (large negative for masked positions)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint rows;
+  uint cols;
+  float mask_fill;
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuffer {
+  float x[];
+};
+
+layout(set = 0, binding = 1, std430) buffer YBuffer {
+  float y[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer MaskBuffer {
+  float mask[];  // 0.0=valid, 1.0=masked (matched ORT convention)
+};
+
+shared float s_max[256];
+shared float s_sum[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint cols = params.cols;
+
+  if (row >= params.rows) return;
+
+  float base = float(row * cols);
+
+  // Step 1: find max per row
+  float local_max = -1.0 / 0.0;  // -inf
+  for (uint i = tid; i < cols; i += 256) {
+    float v = x[uint(base) + i];
+    float m = mask[uint(base) + i];
+    if (m > 0.5f) v = params.mask_fill;
+    if (v > local_max) local_max = v;
+  }
+  s_max[tid] = local_max;
+  barrier();
+  memoryBarrierShared();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      float other = s_max[tid + s];
+      if (other > s_max[tid]) s_max[tid] = other;
+    }
+    barrier();
+    memoryBarrierShared();
+  }
+
+  float row_max = s_max[0];
+
+  // Step 2: compute sum of exp(x - max)
+  float local_sum = 0.0;
+  for (uint i = tid; i < cols; i += 256) {
+    float v = x[uint(base) + i];
+    float m = mask[uint(base) + i];
+    if (m > 0.5f) v = params.mask_fill;
+    local_sum += exp(v - row_max);
+  }
+  s_sum[tid] = local_sum;
+  barrier();
+  memoryBarrierShared();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      s_sum[tid] += s_sum[tid + s];
+    }
+    barrier();
+    memoryBarrierShared();
+  }
+
+  float row_sum = s_sum[0];
+
+  // Step 3: normalize
+  for (uint i = tid; i < cols; i += 256) {
+    float v = x[uint(base) + i];
+    float m = mask[uint(base) + i];
+    if (m > 0.5f) v = params.mask_fill;
+    y[uint(base) + i] = exp(v - row_max) / row_sum;
+  }
+}

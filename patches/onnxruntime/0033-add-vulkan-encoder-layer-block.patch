@@ -1,0 +1,687 @@
+diff --git a/onnxruntime/core/graph/contrib_ops/contrib_defs.cc b/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
+--- a/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
++++ b/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
+@@ -2409,6 +2409,54 @@
+                                   propagateShapeFromInputToOutput(ctx, 0, 0);
+                                 }));
+ 
++ONNX_MS_OPERATOR_SET_SCHEMA(VulkanEncoderLayerBlock, 1,
++                            OpSchema()
++                                .Input(0, "X", "Audited encoder layer input [B, T, 1024]", "T")
++                                .Input(1, "PosEnc", "Relative positional encoding slice [B, P, 1024]", "T")
++                                .Input(2, "AttnMask", "Audited bool attention mask [B, 1, T]", "mask")
++                                .Input(3, "ConvMask", "Audited bool convolution mask [B, T]", "mask")
++                                .Input(4, "NormFf1Weight", "FFN1 LayerNorm scale", "T")
++                                .Input(5, "NormFf1Bias", "FFN1 LayerNorm bias", "T")
++                                .Input(6, "Ff1Linear1Weight", "FFN1 first projection weight [1024, 4096]", "T")
++                                .Input(7, "Ff1Linear2Weight", "FFN1 output projection weight [4096, 1024]", "T")
++                                .Input(8, "NormSelfAttWeight", "Pre-attention LayerNorm scale", "T")
++                                .Input(9, "NormSelfAttBias", "Pre-attention LayerNorm bias", "T")
++                                .Input(10, "LinearQWeight", "Query projection weight [1024, 1024]", "T")
++                                .Input(11, "LinearKWeight", "Key projection weight [1024, 1024]", "T")
++                                .Input(12, "LinearVWeight", "Value projection weight [1024, 1024]", "T")
++                                .Input(13, "LinearPosWeight", "Positional projection weight [1024, 1024]", "T")
++                                .Input(14, "PosBiasU", "Relative position bias u [8, 128]", "T")
++                                .Input(15, "PosBiasV", "Relative position bias v [8, 128]", "T")
++                                .Input(16, "OutProjWeight", "Attention output projection weight [1024, 1024]", "T")
++                                .Input(17, "NormConvWeight", "Post-attention LayerNorm scale", "T")
++                                .Input(18, "NormConvBias", "Post-attention LayerNorm bias", "T")
++                                .Input(19, "ConvPw1Weight", "Conv pointwise-1 weight [2048, 1024, 1]", "T")
++                                .Input(20, "ConvDwWeight", "Conv depthwise weight [1024, 1, K]", "T")
++                                .Input(21, "ConvDwBias", "Conv depthwise bias [1024]", "T")
++                                .Input(22, "ConvPw2Weight", "Conv pointwise-2 weight [1024, 1024, 1]", "T")
++                                .Input(23, "NormFf2Weight", "FFN2 LayerNorm scale", "T")
++                                .Input(24, "NormFf2Bias", "FFN2 LayerNorm bias", "T")
++                                .Input(25, "Ff2Linear1Weight", "FFN2 first projection weight [1024, 4096]", "T")
++                                .Input(26, "Ff2Linear2Weight", "FFN2 output projection weight [4096, 1024]", "T")
++                                .Input(27, "NormOutWeight", "Final LayerNorm scale", "T")
++                                .Input(28, "NormOutBias", "Final LayerNorm bias", "T")
++                                .Attr("hidden_size", "Audited hidden size", AttributeProto::INT, static_cast<int64_t>(1024))
++                                .Attr("num_heads", "Audited attention head count", AttributeProto::INT, static_cast<int64_t>(8))
++                                .Attr("head_size", "Audited attention head size", AttributeProto::INT, static_cast<int64_t>(128))
++                                .Attr("ffn_hidden_size", "Audited FFN hidden size", AttributeProto::INT, static_cast<int64_t>(4096))
++                                .Attr("score_scale", "Audited attention score divisor", AttributeProto::FLOAT, 11.313708f)
++                                .Attr("softmax_axis", "Audited softmax axis", AttributeProto::INT, static_cast<int64_t>(-1))
++                                .Attr("mask_fill_value", "Audited masked fill value before softmax", AttributeProto::FLOAT, -10000.0f)
++                                .Attr("mask_zero_value", "Audited masked output value after softmax", AttributeProto::FLOAT, 0.0f)
++                                .Output(0, "Y", "Audited encoder layer-block output [B, T, 1024]", "T")
++                                .TypeConstraint("T", {"tensor(float)"}, "Constrain floating-point inputs and output to fp32 tensors.")
++                                .TypeConstraint("mask", {"tensor(bool)"}, "Constrain the mask inputs to bool tensors.")
++                                .SetDoc("Prototype large-region Vulkan encoder layer block for the narrow audited Parakeet fp32 safe-stacked family.")
++                                .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
++                                  propagateElemTypeFromInputToOutput(ctx, 0, 0);
++                                  propagateShapeFromInputToOutput(ctx, 0, 0);
++                                }));
++
+ ONNX_MS_OPERATOR_SET_SCHEMA(FusedMatMulActivation, 1,
+                             OpSchema()
+                                 .Input(0, "A", "N-dimensional matrix A", "T")
+diff --git a/onnxruntime/core/graph/contrib_ops/ms_opset.h b/onnxruntime/core/graph/contrib_ops/ms_opset.h
+--- a/onnxruntime/core/graph/contrib_ops/ms_opset.h
++++ b/onnxruntime/core/graph/contrib_ops/ms_opset.h
+@@ -75,6 +75,7 @@
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanResidualAddLayerNorm);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanAttentionMaskedSoftmax);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanEncoderAttentionBlock);
++class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanEncoderLayerBlock);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu);
+@@ -195,6 +196,7 @@
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanResidualAddLayerNorm)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanAttentionMaskedSoftmax)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanEncoderAttentionBlock)>());
++    fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanEncoderLayerBlock)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu)>());
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -177,6 +177,20 @@
+          IsFloatTensorInput(node, 11) && IsFloatTensorInput(node, 12) && IsFloatTensorInput(node, 13);
+ }
+ 
++bool IsSupportedEncoderLayerBlockNode(const Node& node) {
++  return node.Domain() == kMSDomain && node.OpType() == "VulkanEncoderLayerBlock" &&
++         node.InputDefs().size() == 29 && IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) &&
++         IsBoolTensorInput(node, 2) && IsBoolTensorInput(node, 3) && IsFloatTensorInput(node, 4) &&
++         IsFloatTensorInput(node, 5) && IsFloatTensorInput(node, 6) && IsFloatTensorInput(node, 7) &&
++         IsFloatTensorInput(node, 8) && IsFloatTensorInput(node, 9) && IsFloatTensorInput(node, 10) &&
++         IsFloatTensorInput(node, 11) && IsFloatTensorInput(node, 12) && IsFloatTensorInput(node, 13) &&
++         IsFloatTensorInput(node, 14) && IsFloatTensorInput(node, 15) && IsFloatTensorInput(node, 16) &&
++         IsFloatTensorInput(node, 17) && IsFloatTensorInput(node, 18) && IsFloatTensorInput(node, 19) &&
++         IsFloatTensorInput(node, 20) && IsFloatTensorInput(node, 21) && IsFloatTensorInput(node, 22) &&
++         IsFloatTensorInput(node, 23) && IsFloatTensorInput(node, 24) && IsFloatTensorInput(node, 25) &&
++         IsFloatTensorInput(node, 26) && IsFloatTensorInput(node, 27) && IsFloatTensorInput(node, 28);
++}
++
+ void ProbeVulkanRuntime() {
+   void* vulkan_library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+   ORT_ENFORCE(vulkan_library != nullptr, "VulkanExecutionProvider failed to load libvulkan.so.1: ", dlerror());
+@@ -282,6 +296,20 @@
+          IsFloatTensorInput(node, 11) && IsFloatTensorInput(node, 12) && IsFloatTensorInput(node, 13);
+ }
+ 
++bool IsSupportedEncoderLayerBlockNode(const Node& node) {
++  return node.Domain() == kMSDomain && node.OpType() == "VulkanEncoderLayerBlock" &&
++         node.InputDefs().size() == 29 && IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) &&
++         IsBoolTensorInput(node, 2) && IsBoolTensorInput(node, 3) && IsFloatTensorInput(node, 4) &&
++         IsFloatTensorInput(node, 5) && IsFloatTensorInput(node, 6) && IsFloatTensorInput(node, 7) &&
++         IsFloatTensorInput(node, 8) && IsFloatTensorInput(node, 9) && IsFloatTensorInput(node, 10) &&
++         IsFloatTensorInput(node, 11) && IsFloatTensorInput(node, 12) && IsFloatTensorInput(node, 13) &&
++         IsFloatTensorInput(node, 14) && IsFloatTensorInput(node, 15) && IsFloatTensorInput(node, 16) &&
++         IsFloatTensorInput(node, 17) && IsFloatTensorInput(node, 18) && IsFloatTensorInput(node, 19) &&
++         IsFloatTensorInput(node, 20) && IsFloatTensorInput(node, 21) && IsFloatTensorInput(node, 22) &&
++         IsFloatTensorInput(node, 23) && IsFloatTensorInput(node, 24) && IsFloatTensorInput(node, 25) &&
++         IsFloatTensorInput(node, 26) && IsFloatTensorInput(node, 27) && IsFloatTensorInput(node, 28);
++}
++
+ void ProbeVulkanRuntime() {
+   ORT_THROW("VulkanExecutionProvider skeleton currently supports Linux Vulkan runtime probing only");
+ }
+@@ -334,7 +362,8 @@
+                IsSupportedProjectionAttentionMatMulNode(node) ||
+                IsSupportedResidualAddLayerNormNode(node) ||
+                IsSupportedAttentionMaskedSoftmaxNode(node) ||
+-               IsSupportedEncoderAttentionBlockNode(node)) {
++               IsSupportedEncoderAttentionBlockNode(node) ||
++               IsSupportedEncoderLayerBlockNode(node)) {
+       supported = true;
+     }
+ 
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -764,29 +764,30 @@
+   }
+ }
+ 
+-Status ComputeHostEncoderAttentionBlock(const float* x,
+-                                        const float* pos_enc,
+-                                        const bool* attn_mask,
+-                                        const float* norm_self_att_weight,
+-                                        const float* norm_self_att_bias,
+-                                        const float* linear_q_weight,
+-                                        const float* linear_k_weight,
+-                                        const float* linear_v_weight,
+-                                        const float* linear_pos_weight,
+-                                        const float* pos_bias_u,
+-                                        const float* pos_bias_v,
+-                                        const float* out_proj_weight,
+-                                        const float* norm_conv_weight,
+-                                        const float* norm_conv_bias,
+-                                        float* y,
+-                                        int64_t batch,
+-                                        int64_t sequence_length,
+-                                        int64_t pos_length,
+-                                        int64_t hidden_size,
+-                                        int64_t num_heads,
+-                                        int64_t head_size,
+-                                        float score_scale,
+-                                        concurrency::ThreadPool* thread_pool) {
++Status ComputeHostEncoderAttentionBlockCore(const float* x,
++                                            const float* pos_enc,
++                                            const bool* attn_mask,
++                                            const float* norm_self_att_weight,
++                                            const float* norm_self_att_bias,
++                                            const float* linear_q_weight,
++                                            const float* linear_k_weight,
++                                            const float* linear_v_weight,
++                                            const float* linear_pos_weight,
++                                            const float* pos_bias_u,
++                                            const float* pos_bias_v,
++                                            const float* out_proj_weight,
++                                            const float* norm_conv_weight,
++                                            const float* norm_conv_bias,
++                                            float* y,
++                                            float* attention_residual_output,
++                                            int64_t batch,
++                                            int64_t sequence_length,
++                                            int64_t pos_length,
++                                            int64_t hidden_size,
++                                            int64_t num_heads,
++                                            int64_t head_size,
++                                            float score_scale,
++                                            concurrency::ThreadPool* thread_pool) {
+   const int64_t rows = batch * sequence_length;
+   const int64_t pos_rows = batch * pos_length;
+   std::vector<float> normed(static_cast<size_t>(rows * hidden_size));
+@@ -867,12 +868,276 @@
+   for (size_t i = 0; i < residual.size(); ++i) {
+     residual[i] = out_proj[i] + x[i];
+   }
++  if (attention_residual_output != nullptr) {
++    std::copy(residual.begin(), residual.end(), attention_residual_output);
++  }
+ 
+   ORT_RETURN_IF_ERROR(
+       ComputeHostLayerNorm(residual.data(), norm_conv_weight, norm_conv_bias, y, rows, hidden_size, 1e-5f));
+   return Status::OK();
+ }
+ 
++Status ComputeHostEncoderAttentionBlock(const float* x,
++                                        const float* pos_enc,
++                                        const bool* attn_mask,
++                                        const float* norm_self_att_weight,
++                                        const float* norm_self_att_bias,
++                                        const float* linear_q_weight,
++                                        const float* linear_k_weight,
++                                        const float* linear_v_weight,
++                                        const float* linear_pos_weight,
++                                        const float* pos_bias_u,
++                                        const float* pos_bias_v,
++                                        const float* out_proj_weight,
++                                        const float* norm_conv_weight,
++                                        const float* norm_conv_bias,
++                                        float* y,
++                                        int64_t batch,
++                                        int64_t sequence_length,
++                                        int64_t pos_length,
++                                        int64_t hidden_size,
++                                        int64_t num_heads,
++                                        int64_t head_size,
++                                        float score_scale,
++                                        concurrency::ThreadPool* thread_pool) {
++  return ComputeHostEncoderAttentionBlockCore(
++      x, pos_enc, attn_mask, norm_self_att_weight, norm_self_att_bias, linear_q_weight, linear_k_weight,
++      linear_v_weight, linear_pos_weight, pos_bias_u, pos_bias_v, out_proj_weight, norm_conv_weight,
++      norm_conv_bias, y, nullptr, batch, sequence_length, pos_length, hidden_size, num_heads, head_size,
++      score_scale, thread_pool);
++}
++
++inline float ComputeHostSigmoid(float value) {
++  if (value >= 0.0f) {
++    const float z = std::exp(-value);
++    return 1.0f / (1.0f + z);
++  }
++  const float z = std::exp(value);
++  return z / (1.0f + z);
++}
++
++Status ComputeHostFfnResidualBlock(const float* x,
++                                   const float* norm_weight,
++                                   const float* norm_bias,
++                                   const float* linear1_weight,
++                                   const float* linear2_weight,
++                                   float* residual_output,
++                                   int64_t batch,
++                                   int64_t sequence_length,
++                                   int64_t hidden_size,
++                                   int64_t ffn_hidden_size,
++                                   concurrency::ThreadPool* thread_pool) {
++  const int64_t rows = batch * sequence_length;
++  std::vector<float> normed(static_cast<size_t>(rows * hidden_size));
++  ORT_RETURN_IF_ERROR(ComputeHostLayerNorm(
++      x, norm_weight, norm_bias, normed.data(), rows, hidden_size, 1e-5f));
++
++  const vulkan::VulkanMatMulShape linear1_shape{
++      static_cast<uint32_t>(batch),
++      static_cast<uint32_t>(sequence_length),
++      static_cast<uint32_t>(ffn_hidden_size),
++      static_cast<uint32_t>(hidden_size),
++      {batch, sequence_length, ffn_hidden_size},
++  };
++  const vulkan::VulkanMatMulShape linear2_shape{
++      static_cast<uint32_t>(batch),
++      static_cast<uint32_t>(sequence_length),
++      static_cast<uint32_t>(hidden_size),
++      static_cast<uint32_t>(ffn_hidden_size),
++      {batch, sequence_length, hidden_size},
++  };
++
++  std::vector<float> linear1_output(static_cast<size_t>(rows * ffn_hidden_size));
++  ORT_RETURN_IF_ERROR(ComputeHostMatMul(
++      normed.data(), linear1_weight, linear1_output.data(), linear1_shape, thread_pool));
++
++  std::vector<float> silu_output(linear1_output.size());
++  for (size_t i = 0; i < linear1_output.size(); ++i) {
++    silu_output[i] = linear1_output[i] * ComputeHostSigmoid(linear1_output[i]);
++  }
++
++  std::vector<float> linear2_output(static_cast<size_t>(rows * hidden_size));
++  ORT_RETURN_IF_ERROR(ComputeHostMatMul(
++      silu_output.data(), linear2_weight, linear2_output.data(), linear2_shape, thread_pool));
++
++  for (size_t i = 0; i < linear2_output.size(); ++i) {
++    residual_output[i] = x[i] + linear2_output[i];
++  }
++  return Status::OK();
++}
++
++void ComputeHostPointwiseConv1d(const float* input,
++                                const float* weight,
++                                float* output,
++                                int64_t batch,
++                                int64_t sequence_length,
++                                int64_t input_channels,
++                                int64_t output_channels) {
++  for (int64_t b = 0; b < batch; ++b) {
++    for (int64_t t = 0; t < sequence_length; ++t) {
++      for (int64_t oc = 0; oc < output_channels; ++oc) {
++        float sum = 0.0f;
++        for (int64_t ic = 0; ic < input_channels; ++ic) {
++          const size_t input_index = static_cast<size_t>(((b * sequence_length) + t) * input_channels + ic);
++          const size_t weight_index = static_cast<size_t>((oc * input_channels + ic));
++          sum += input[input_index] * weight[weight_index];
++        }
++        const size_t output_index = static_cast<size_t>(((b * sequence_length) + t) * output_channels + oc);
++        output[output_index] = sum;
++      }
++    }
++  }
++}
++
++void ComputeHostDepthwiseConv1d(const float* input,
++                                const float* weight,
++                                const float* bias,
++                                float* output,
++                                int64_t batch,
++                                int64_t sequence_length,
++                                int64_t channels,
++                                int64_t kernel_size) {
++  const int64_t pad = kernel_size / 2;
++  for (int64_t b = 0; b < batch; ++b) {
++    for (int64_t t = 0; t < sequence_length; ++t) {
++      for (int64_t c = 0; c < channels; ++c) {
++        float sum = bias[c];
++        for (int64_t k = 0; k < kernel_size; ++k) {
++          const int64_t source_t = t + k - pad;
++          if (source_t < 0 || source_t >= sequence_length) {
++            continue;
++          }
++          const size_t input_index = static_cast<size_t>(((b * sequence_length) + source_t) * channels + c);
++          const size_t weight_index = static_cast<size_t>(c * kernel_size + k);
++          sum += input[input_index] * weight[weight_index];
++        }
++        const size_t output_index = static_cast<size_t>(((b * sequence_length) + t) * channels + c);
++        output[output_index] = sum;
++      }
++    }
++  }
++}
++
++Status ComputeHostConvModuleBlock(const float* norm_conv,
++                                  const float* attention_residual,
++                                  const bool* conv_mask,
++                                  const float* conv_pw1_weight,
++                                  const float* conv_dw_weight,
++                                  const float* conv_dw_bias,
++                                  const float* conv_pw2_weight,
++                                  float* residual_output,
++                                  int64_t batch,
++                                  int64_t sequence_length,
++                                  int64_t hidden_size,
++                                  int64_t kernel_size) {
++  const int64_t rows = batch * sequence_length;
++  const int64_t pw1_channels = hidden_size * 2;
++  std::vector<float> pointwise1(static_cast<size_t>(rows * pw1_channels));
++  ComputeHostPointwiseConv1d(norm_conv, conv_pw1_weight, pointwise1.data(), batch, sequence_length, hidden_size,
++                             pw1_channels);
++
++  std::vector<float> masked_glu(static_cast<size_t>(rows * hidden_size));
++  for (int64_t b = 0; b < batch; ++b) {
++    for (int64_t t = 0; t < sequence_length; ++t) {
++      const bool masked = conv_mask[static_cast<size_t>(b * sequence_length + t)];
++      for (int64_t c = 0; c < hidden_size; ++c) {
++        const size_t a_index = static_cast<size_t>(((b * sequence_length) + t) * pw1_channels + c);
++        const size_t b_index = static_cast<size_t>(((b * sequence_length) + t) * pw1_channels + hidden_size + c);
++        const size_t output_index = static_cast<size_t>(((b * sequence_length) + t) * hidden_size + c);
++        const float glu = pointwise1[a_index] * ComputeHostSigmoid(pointwise1[b_index]);
++        masked_glu[output_index] = masked ? 0.0f : glu;
++      }
++    }
++  }
++
++  std::vector<float> depthwise(static_cast<size_t>(rows * hidden_size));
++  ComputeHostDepthwiseConv1d(masked_glu.data(), conv_dw_weight, conv_dw_bias, depthwise.data(), batch,
++                             sequence_length, hidden_size, kernel_size);
++
++  std::vector<float> activated(depthwise.size());
++  for (size_t i = 0; i < depthwise.size(); ++i) {
++    activated[i] = depthwise[i] * ComputeHostSigmoid(depthwise[i]);
++  }
++
++  std::vector<float> pointwise2(static_cast<size_t>(rows * hidden_size));
++  ComputeHostPointwiseConv1d(activated.data(), conv_pw2_weight, pointwise2.data(), batch, sequence_length,
++                             hidden_size, hidden_size);
++
++  for (size_t i = 0; i < pointwise2.size(); ++i) {
++    residual_output[i] = attention_residual[i] + pointwise2[i];
++  }
++  return Status::OK();
++}
++
++Status ComputeHostEncoderLayerBlock(const float* x,
++                                    const float* pos_enc,
++                                    const bool* attn_mask,
++                                    const bool* conv_mask,
++                                    const float* norm_ff1_weight,
++                                    const float* norm_ff1_bias,
++                                    const float* ff1_linear1_weight,
++                                    const float* ff1_linear2_weight,
++                                    const float* norm_self_att_weight,
++                                    const float* norm_self_att_bias,
++                                    const float* linear_q_weight,
++                                    const float* linear_k_weight,
++                                    const float* linear_v_weight,
++                                    const float* linear_pos_weight,
++                                    const float* pos_bias_u,
++                                    const float* pos_bias_v,
++                                    const float* out_proj_weight,
++                                    const float* norm_conv_weight,
++                                    const float* norm_conv_bias,
++                                    const float* conv_pw1_weight,
++                                    const float* conv_dw_weight,
++                                    const float* conv_dw_bias,
++                                    const float* conv_pw2_weight,
++                                    const float* norm_ff2_weight,
++                                    const float* norm_ff2_bias,
++                                    const float* ff2_linear1_weight,
++                                    const float* ff2_linear2_weight,
++                                    const float* norm_out_weight,
++                                    const float* norm_out_bias,
++                                    float* y,
++                                    int64_t batch,
++                                    int64_t sequence_length,
++                                    int64_t pos_length,
++                                    int64_t hidden_size,
++                                    int64_t num_heads,
++                                    int64_t head_size,
++                                    int64_t ffn_hidden_size,
++                                    int64_t conv_kernel_size,
++                                    float score_scale,
++                                    concurrency::ThreadPool* thread_pool) {
++  const int64_t rows = batch * sequence_length;
++  std::vector<float> ff1_residual(static_cast<size_t>(rows * hidden_size));
++  ORT_RETURN_IF_ERROR(ComputeHostFfnResidualBlock(
++      x, norm_ff1_weight, norm_ff1_bias, ff1_linear1_weight, ff1_linear2_weight, ff1_residual.data(), batch,
++      sequence_length, hidden_size, ffn_hidden_size, thread_pool));
++
++  std::vector<float> attention_residual(static_cast<size_t>(rows * hidden_size));
++  std::vector<float> norm_conv(static_cast<size_t>(rows * hidden_size));
++  ORT_RETURN_IF_ERROR(ComputeHostEncoderAttentionBlockCore(
++      ff1_residual.data(), pos_enc, attn_mask, norm_self_att_weight, norm_self_att_bias, linear_q_weight,
++      linear_k_weight, linear_v_weight, linear_pos_weight, pos_bias_u, pos_bias_v, out_proj_weight,
++      norm_conv_weight, norm_conv_bias, norm_conv.data(), attention_residual.data(), batch, sequence_length,
++      pos_length, hidden_size, num_heads, head_size, score_scale, thread_pool));
++
++  std::vector<float> conv_residual(static_cast<size_t>(rows * hidden_size));
++  ORT_RETURN_IF_ERROR(ComputeHostConvModuleBlock(
++      norm_conv.data(), attention_residual.data(), conv_mask, conv_pw1_weight, conv_dw_weight, conv_dw_bias,
++      conv_pw2_weight, conv_residual.data(), batch, sequence_length, hidden_size, conv_kernel_size));
++
++  std::vector<float> ff2_residual(static_cast<size_t>(rows * hidden_size));
++  ORT_RETURN_IF_ERROR(ComputeHostFfnResidualBlock(
++      conv_residual.data(), norm_ff2_weight, norm_ff2_bias, ff2_linear1_weight, ff2_linear2_weight,
++      ff2_residual.data(), batch, sequence_length, hidden_size, ffn_hidden_size, thread_pool));
++
++  ORT_RETURN_IF_ERROR(
++      ComputeHostLayerNorm(ff2_residual.data(), norm_out_weight, norm_out_bias, y, rows, hidden_size, 1e-5f));
++  return Status::OK();
++}
++
+ const char* ElementwiseOpName(vulkan::VulkanElementwiseOp op) {
+   if (op == vulkan::VulkanElementwiseOp::Add) {
+     return "Add";
+@@ -1660,6 +1925,194 @@
+   float mask_zero_value_ = 0.0f;
+ };
+ 
++class VulkanEncoderLayerBlock final : public OpKernel {
++ public:
++  explicit VulkanEncoderLayerBlock(const OpKernelInfo& info) : OpKernel(info) {
++    hidden_size_ = info.GetAttrOrDefault<int64_t>("hidden_size", 1024);
++    num_heads_ = info.GetAttrOrDefault<int64_t>("num_heads", 8);
++    head_size_ = info.GetAttrOrDefault<int64_t>("head_size", 128);
++    ffn_hidden_size_ = info.GetAttrOrDefault<int64_t>("ffn_hidden_size", 4096);
++    score_scale_ = info.GetAttrOrDefault<float>("score_scale", 11.313708f);
++    softmax_axis_ = info.GetAttrOrDefault<int64_t>("softmax_axis", -1);
++    mask_fill_value_ = info.GetAttrOrDefault<float>("mask_fill_value", -10000.0f);
++    mask_zero_value_ = info.GetAttrOrDefault<float>("mask_zero_value", 0.0f);
++  }
++
++  Status Compute(OpKernelContext* ctx) const override {
++    ORT_RETURN_IF_NOT(Node().InputDefs().size() == 29,
++                      "VulkanEncoderLayerBlock requires exactly 29 inputs");
++    const auto* x = ctx->Input<Tensor>(0);
++    const auto* pos_enc = ctx->Input<Tensor>(1);
++    const auto* attn_mask = ctx->Input<Tensor>(2);
++    const auto* conv_mask = ctx->Input<Tensor>(3);
++    const auto* norm_ff1_weight = ctx->Input<Tensor>(4);
++    const auto* norm_ff1_bias = ctx->Input<Tensor>(5);
++    const auto* ff1_linear1_weight = ctx->Input<Tensor>(6);
++    const auto* ff1_linear2_weight = ctx->Input<Tensor>(7);
++    const auto* norm_self_att_weight = ctx->Input<Tensor>(8);
++    const auto* norm_self_att_bias = ctx->Input<Tensor>(9);
++    const auto* linear_q_weight = ctx->Input<Tensor>(10);
++    const auto* linear_k_weight = ctx->Input<Tensor>(11);
++    const auto* linear_v_weight = ctx->Input<Tensor>(12);
++    const auto* linear_pos_weight = ctx->Input<Tensor>(13);
++    const auto* pos_bias_u = ctx->Input<Tensor>(14);
++    const auto* pos_bias_v = ctx->Input<Tensor>(15);
++    const auto* out_proj_weight = ctx->Input<Tensor>(16);
++    const auto* norm_conv_weight = ctx->Input<Tensor>(17);
++    const auto* norm_conv_bias = ctx->Input<Tensor>(18);
++    const auto* conv_pw1_weight = ctx->Input<Tensor>(19);
++    const auto* conv_dw_weight = ctx->Input<Tensor>(20);
++    const auto* conv_dw_bias = ctx->Input<Tensor>(21);
++    const auto* conv_pw2_weight = ctx->Input<Tensor>(22);
++    const auto* norm_ff2_weight = ctx->Input<Tensor>(23);
++    const auto* norm_ff2_bias = ctx->Input<Tensor>(24);
++    const auto* ff2_linear1_weight = ctx->Input<Tensor>(25);
++    const auto* ff2_linear2_weight = ctx->Input<Tensor>(26);
++    const auto* norm_out_weight = ctx->Input<Tensor>(27);
++    const auto* norm_out_bias = ctx->Input<Tensor>(28);
++    ORT_RETURN_IF_NOT(
++        x != nullptr && pos_enc != nullptr && attn_mask != nullptr && conv_mask != nullptr &&
++            norm_ff1_weight != nullptr && norm_ff1_bias != nullptr && ff1_linear1_weight != nullptr &&
++            ff1_linear2_weight != nullptr && norm_self_att_weight != nullptr && norm_self_att_bias != nullptr &&
++            linear_q_weight != nullptr && linear_k_weight != nullptr && linear_v_weight != nullptr &&
++            linear_pos_weight != nullptr && pos_bias_u != nullptr && pos_bias_v != nullptr &&
++            out_proj_weight != nullptr && norm_conv_weight != nullptr && norm_conv_bias != nullptr &&
++            conv_pw1_weight != nullptr && conv_dw_weight != nullptr && conv_dw_bias != nullptr &&
++            conv_pw2_weight != nullptr && norm_ff2_weight != nullptr && norm_ff2_bias != nullptr &&
++            ff2_linear1_weight != nullptr && ff2_linear2_weight != nullptr && norm_out_weight != nullptr &&
++            norm_out_bias != nullptr,
++        "VulkanEncoderLayerBlock requires all audited inputs");
++
++    ORT_RETURN_IF_NOT(hidden_size_ == 1024 && num_heads_ == 8 && head_size_ == 128 && ffn_hidden_size_ == 4096,
++                      "VulkanEncoderLayerBlock only supports hidden_size=1024, num_heads=8, head_size=128, ffn_hidden_size=4096");
++    ORT_RETURN_IF_NOT(softmax_axis_ == -1,
++                      "VulkanEncoderLayerBlock only supports softmax_axis=-1");
++    ORT_RETURN_IF_NOT(std::abs(mask_fill_value_ + 10000.0f) < 1e-6f && std::abs(mask_zero_value_) < 1e-6f,
++                      "VulkanEncoderLayerBlock only supports mask_fill_value=-10000 and mask_zero_value=0");
++
++    ORT_RETURN_IF_NOT(x->Shape().NumDimensions() == 3,
++                      "VulkanEncoderLayerBlock requires X with shape [B, T, 1024]");
++    ORT_RETURN_IF_NOT(pos_enc->Shape().NumDimensions() == 3,
++                      "VulkanEncoderLayerBlock requires PosEnc with shape [B, P, 1024]");
++    ORT_RETURN_IF_NOT(attn_mask->Shape().NumDimensions() == 3,
++                      "VulkanEncoderLayerBlock requires AttnMask with shape [B, 1, T]");
++    ORT_RETURN_IF_NOT(conv_mask->Shape().NumDimensions() == 2,
++                      "VulkanEncoderLayerBlock requires ConvMask with shape [B, T]");
++
++    const int64_t batch = x->Shape()[0];
++    const int64_t sequence_length = x->Shape()[1];
++    const int64_t hidden_size = x->Shape()[2];
++    const int64_t pos_batch = pos_enc->Shape()[0];
++    const int64_t pos_length = pos_enc->Shape()[1];
++    ORT_RETURN_IF_NOT(hidden_size == hidden_size_ && pos_enc->Shape()[2] == hidden_size_,
++                      "VulkanEncoderLayerBlock requires hidden size 1024 on X and PosEnc");
++    ORT_RETURN_IF_NOT(batch == pos_batch,
++                      "VulkanEncoderLayerBlock requires matching batch dimensions for X and PosEnc");
++    ORT_RETURN_IF_NOT(sequence_length > 0 && pos_length >= sequence_length,
++                      "VulkanEncoderLayerBlock requires positive T and P >= T");
++    ORT_RETURN_IF_NOT(attn_mask->Shape()[0] == batch && attn_mask->Shape()[1] == 1 &&
++                          attn_mask->Shape()[2] == sequence_length,
++                      "VulkanEncoderLayerBlock requires AttnMask shape [B, 1, T]");
++    ORT_RETURN_IF_NOT(conv_mask->Shape()[0] == batch && conv_mask->Shape()[1] == sequence_length,
++                      "VulkanEncoderLayerBlock requires ConvMask shape [B, T]");
++
++    ORT_RETURN_IF_NOT(norm_ff1_weight->Shape() == TensorShape({hidden_size_}) &&
++                          norm_ff1_bias->Shape() == TensorShape({hidden_size_}) &&
++                          norm_self_att_weight->Shape() == TensorShape({hidden_size_}) &&
++                          norm_self_att_bias->Shape() == TensorShape({hidden_size_}) &&
++                          norm_conv_weight->Shape() == TensorShape({hidden_size_}) &&
++                          norm_conv_bias->Shape() == TensorShape({hidden_size_}) &&
++                          norm_ff2_weight->Shape() == TensorShape({hidden_size_}) &&
++                          norm_ff2_bias->Shape() == TensorShape({hidden_size_}) &&
++                          norm_out_weight->Shape() == TensorShape({hidden_size_}) &&
++                          norm_out_bias->Shape() == TensorShape({hidden_size_}),
++                      "VulkanEncoderLayerBlock requires rank-1 LayerNorm scale/bias tensors of length 1024");
++    ORT_RETURN_IF_NOT(ff1_linear1_weight->Shape() == TensorShape({hidden_size_, ffn_hidden_size_}) &&
++                          ff1_linear2_weight->Shape() == TensorShape({ffn_hidden_size_, hidden_size_}) &&
++                          ff2_linear1_weight->Shape() == TensorShape({hidden_size_, ffn_hidden_size_}) &&
++                          ff2_linear2_weight->Shape() == TensorShape({ffn_hidden_size_, hidden_size_}),
++                      "VulkanEncoderLayerBlock requires audited FFN projection weights [1024, 4096] and [4096, 1024]");
++    ORT_RETURN_IF_NOT(linear_q_weight->Shape() == TensorShape({hidden_size_, hidden_size_}) &&
++                          linear_k_weight->Shape() == TensorShape({hidden_size_, hidden_size_}) &&
++                          linear_v_weight->Shape() == TensorShape({hidden_size_, hidden_size_}) &&
++                          linear_pos_weight->Shape() == TensorShape({hidden_size_, hidden_size_}) &&
++                          out_proj_weight->Shape() == TensorShape({hidden_size_, hidden_size_}),
++                      "VulkanEncoderLayerBlock requires audited [1024, 1024] attention projection weights");
++    ORT_RETURN_IF_NOT(pos_bias_u->Shape() == TensorShape({num_heads_, head_size_}) &&
++                          pos_bias_v->Shape() == TensorShape({num_heads_, head_size_}),
++                      "VulkanEncoderLayerBlock requires audited positional bias shapes [8, 128]");
++    ORT_RETURN_IF_NOT(conv_pw1_weight->Shape() == TensorShape({hidden_size_ * 2, hidden_size_, 1}) &&
++                          conv_pw2_weight->Shape() == TensorShape({hidden_size_, hidden_size_, 1}),
++                      "VulkanEncoderLayerBlock requires audited pointwise conv weights [2048, 1024, 1] and [1024, 1024, 1]");
++    ORT_RETURN_IF_NOT(conv_dw_weight->Shape().NumDimensions() == 3 && conv_dw_weight->Shape()[0] == hidden_size_ &&
++                          conv_dw_weight->Shape()[1] == 1 && conv_dw_bias->Shape() == TensorShape({hidden_size_}),
++                      "VulkanEncoderLayerBlock requires audited depthwise conv weight [1024, 1, K] and bias [1024]");
++    const int64_t conv_kernel_size = conv_dw_weight->Shape()[2];
++    ORT_RETURN_IF_NOT(conv_kernel_size > 0 && (conv_kernel_size % 2) == 1,
++                      "VulkanEncoderLayerBlock requires an odd positive depthwise conv kernel size");
++
++    Tensor* y = ctx->Output(0, x->Shape());
++    if (y->Shape().Size() == 0) {
++      return Status::OK();
++    }
++
++    const auto& input_defs = Node().InputDefs();
++    const auto& output_defs = Node().OutputDefs();
++    const std::string* x_name = TensorArgName(input_defs, 0);
++    const std::string* pos_name = TensorArgName(input_defs, 1);
++    const std::string* output_name = TensorArgName(output_defs, 0);
++    const std::string empty_name;
++    const std::string x_tensor_name = x_name != nullptr ? *x_name : empty_name;
++    const std::string pos_tensor_name = pos_name != nullptr ? *pos_name : empty_name;
++    const std::string output_tensor_name = output_name != nullptr ? *output_name : empty_name;
++
++    const float* x_data = nullptr;
++    const float* pos_data = nullptr;
++    bool x_resident_input = false;
++    bool pos_resident_input = false;
++    bool x_deferred_wait = false;
++    bool pos_deferred_wait = false;
++    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
++        x_tensor_name, x->Data<float>(), x->Shape().Size(), x_data, &x_resident_input, &x_deferred_wait));
++    ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
++        pos_tensor_name, pos_enc->Data<float>(), pos_enc->Shape().Size(), pos_data, &pos_resident_input,
++        &pos_deferred_wait));
++
++    ORT_RETURN_IF_ERROR(ComputeHostEncoderLayerBlock(
++        x_data, pos_data, attn_mask->Data<bool>(), conv_mask->Data<bool>(), norm_ff1_weight->Data<float>(),
++        norm_ff1_bias->Data<float>(), ff1_linear1_weight->Data<float>(), ff1_linear2_weight->Data<float>(),
++        norm_self_att_weight->Data<float>(), norm_self_att_bias->Data<float>(), linear_q_weight->Data<float>(),
++        linear_k_weight->Data<float>(), linear_v_weight->Data<float>(), linear_pos_weight->Data<float>(),
++        pos_bias_u->Data<float>(), pos_bias_v->Data<float>(), out_proj_weight->Data<float>(),
++        norm_conv_weight->Data<float>(), norm_conv_bias->Data<float>(), conv_pw1_weight->Data<float>(),
++        conv_dw_weight->Data<float>(), conv_dw_bias->Data<float>(), conv_pw2_weight->Data<float>(),
++        norm_ff2_weight->Data<float>(), norm_ff2_bias->Data<float>(), ff2_linear1_weight->Data<float>(),
++        ff2_linear2_weight->Data<float>(), norm_out_weight->Data<float>(), norm_out_bias->Data<float>(),
++        y->MutableData<float>(), batch, sequence_length, pos_length, hidden_size_, num_heads_, head_size_,
++        ffn_hidden_size_, conv_kernel_size, score_scale_, ctx->GetOperatorThreadPool()));
++
++    ClearVulkanMatMulResidency(output_tensor_name);
++    const bool resident_input = x_resident_input || pos_resident_input;
++    const bool deferred_wait = x_deferred_wait || pos_deferred_wait;
++    AppendVulkanResidencyTrace(
++        "VulkanEncoderLayerBlock", x_data, pos_data, y->MutableData<float>(), x->Shape().Size(),
++        pos_enc->Shape().Size(), y->Shape().Size(), true, false, resident_input, deferred_wait,
++        resident_input ? HostFallbackConsumerBoundaryReason() : "none", nullptr,
++        resident_input, resident_input ? HostFallbackConsumerBoundaryReason() : "none", false);
++    return Status::OK();
++  }
++
++ private:
++  int64_t hidden_size_ = 1024;
++  int64_t num_heads_ = 8;
++  int64_t head_size_ = 128;
++  int64_t ffn_hidden_size_ = 4096;
++  float score_scale_ = 11.313708f;
++  int64_t softmax_axis_ = -1;
++  float mask_fill_value_ = -10000.0f;
++  float mask_zero_value_ = 0.0f;
++};
++
+ class VulkanReshape final : public OpKernel {
+  public:
+   explicit VulkanReshape(const OpKernelInfo& info) : OpKernel(info),
+@@ -1826,6 +2279,16 @@
+         .TypeConstraint("mask", DataTypeImpl::GetTensorType<bool>()),
+     VulkanEncoderAttentionBlock);
+ 
++ONNX_OPERATOR_KERNEL_EX(
++    VulkanEncoderLayerBlock,
++    kMSDomain,
++    1,
++    kVulkanExecutionProvider,
++    KernelDefBuilder()
++        .TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
++        .TypeConstraint("mask", DataTypeImpl::GetTensorType<bool>()),
++    VulkanEncoderLayerBlock);
++
+ namespace vulkan {
+ 
+ std::shared_ptr<KernelRegistry> GetVulkanKernelRegistry() {
+@@ -1852,6 +2315,8 @@
+                                                             VulkanAttentionMaskedSoftmax)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
+                                                             VulkanEncoderAttentionBlock)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
++                                                            VulkanEncoderLayerBlock)>,
+   };
+ 
+   for (auto& function_table_entry : function_table) {

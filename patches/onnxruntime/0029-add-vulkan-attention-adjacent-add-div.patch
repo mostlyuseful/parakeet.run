@@ -1,0 +1,626 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise.comp b/onnxruntime/core/providers/vulkan/vulkan_elementwise.comp
+new file mode 100644
+index 0000000..58a36ec
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise.comp
+@@ -0,0 +1,53 @@
++#version 450
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform Params {
++  uint element_count;
++  uint a_size;
++  uint b_size;
++  uint op;
++} params;
++
++layout(set = 0, binding = 0, std430) readonly buffer ABuffer {
++  float a[];
++};
++
++layout(set = 0, binding = 1, std430) readonly buffer BBuffer {
++  float b[];
++};
++
++layout(set = 0, binding = 2, std430) buffer YBuffer {
++  float y[];
++};
++
++uint input_index(uint output_index, uint input_size, uint element_count) {
++  if (input_size == element_count) {
++    return output_index;
++  }
++  if (input_size == 1u) {
++    return 0u;
++  }
++  return output_index % input_size;
++}
++
++void main() {
++  uint idx = gl_GlobalInvocationID.x;
++  if (idx >= params.element_count) {
++    return;
++  }
++
++  float av = a[input_index(idx, params.a_size, params.element_count)];
++  float bv = b[input_index(idx, params.b_size, params.element_count)];
++
++  float result;
++  if (params.op == 0u) {
++    result = av + bv;
++  } else if (params.op == 1u) {
++    result = av * bv;
++  } else {
++    result = av / bv;
++  }
++
++  y[idx] = result;
++}
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+index f6bd64b..9d9f5d4 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+@@ -28,144 +28,7 @@ namespace {
+ 
+ constexpr uint32_t kLocalSizeX = 256;
+ 
+-static constexpr uint32_t kElementwiseSpirv[] = {
+-    0x07230203u, 0x00010000u, 0x0008000bu, 0x0000007bu, 0x00000000u, 0x00020011u,
+-    0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+-    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u,
+-    0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu, 0x00060010u, 0x00000004u,
+-    0x00000011u, 0x00000100u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u,
+-    0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u,
+-    0x00000008u, 0x00786469u, 0x00080005u, 0x0000000bu, 0x475f6c67u, 0x61626f6cu,
+-    0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00040005u, 0x00000011u,
+-    0x61726150u, 0x0000736du, 0x00070006u, 0x00000011u, 0x00000000u, 0x6d656c65u,
+-    0x5f746e65u, 0x6e756f63u, 0x00000074u, 0x00050006u, 0x00000011u, 0x00000001u,
+-    0x69735f61u, 0x0000657au, 0x00050006u, 0x00000011u, 0x00000002u, 0x69735f62u,
+-    0x0000657au, 0x00040006u, 0x00000011u, 0x00000003u, 0x0000706fu, 0x00040005u,
+-    0x00000013u, 0x61726170u, 0x0000736du, 0x00040005u, 0x0000001eu, 0x6e695f61u,
+-    0x00786564u, 0x00040005u, 0x00000038u, 0x6e695f62u, 0x00786564u, 0x00030005u,
+-    0x00000053u, 0x00007661u, 0x00040005u, 0x00000055u, 0x66754241u, 0x00726566u,
+-    0x00040006u, 0x00000055u, 0x00000000u, 0x00000061u, 0x00030005u, 0x00000057u,
+-    0x00000000u, 0x00030005u, 0x0000005cu, 0x00007662u, 0x00040005u, 0x0000005eu,
+-    0x66754242u, 0x00726566u, 0x00040006u, 0x0000005eu, 0x00000000u, 0x00000062u,
+-    0x00030005u, 0x00000060u, 0x00000000u, 0x00040005u, 0x00000065u, 0x66754259u,
+-    0x00726566u, 0x00040006u, 0x00000065u, 0x00000000u, 0x00000079u, 0x00030005u,
+-    0x00000067u, 0x00000000u, 0x00040047u, 0x0000000bu, 0x0000000bu, 0x0000001cu,
+-    0x00030047u, 0x00000011u, 0x00000002u, 0x00050048u, 0x00000011u, 0x00000000u,
+-    0x00000023u, 0x00000000u, 0x00050048u, 0x00000011u, 0x00000001u, 0x00000023u,
+-    0x00000004u, 0x00050048u, 0x00000011u, 0x00000002u, 0x00000023u, 0x00000008u,
+-    0x00050048u, 0x00000011u, 0x00000003u, 0x00000023u, 0x0000000cu, 0x00040047u,
+-    0x00000054u, 0x00000006u, 0x00000004u, 0x00030047u, 0x00000055u, 0x00000003u,
+-    0x00040048u, 0x00000055u, 0x00000000u, 0x00000018u, 0x00050048u, 0x00000055u,
+-    0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x00000057u, 0x00000018u,
+-    0x00040047u, 0x00000057u, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000057u,
+-    0x00000022u, 0x00000000u, 0x00040047u, 0x0000005du, 0x00000006u, 0x00000004u,
+-    0x00030047u, 0x0000005eu, 0x00000003u, 0x00040048u, 0x0000005eu, 0x00000000u,
+-    0x00000018u, 0x00050048u, 0x0000005eu, 0x00000000u, 0x00000023u, 0x00000000u,
+-    0x00030047u, 0x00000060u, 0x00000018u, 0x00040047u, 0x00000060u, 0x00000021u,
+-    0x00000001u, 0x00040047u, 0x00000060u, 0x00000022u, 0x00000000u, 0x00040047u,
+-    0x00000064u, 0x00000006u, 0x00000004u, 0x00030047u, 0x00000065u, 0x00000003u,
+-    0x00040048u, 0x00000065u, 0x00000000u, 0x00000019u, 0x00050048u, 0x00000065u,
+-    0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x00000067u, 0x00000019u,
+-    0x00040047u, 0x00000067u, 0x00000021u, 0x00000002u, 0x00040047u, 0x00000067u,
+-    0x00000022u, 0x00000000u, 0x00040047u, 0x0000007au, 0x0000000bu, 0x00000019u,
+-    0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u,
+-    0x00000006u, 0x00000020u, 0x00000000u, 0x00040020u, 0x00000007u, 0x00000007u,
+-    0x00000006u, 0x00040017u, 0x00000009u, 0x00000006u, 0x00000003u, 0x00040020u,
+-    0x0000000au, 0x00000001u, 0x00000009u, 0x0004003bu, 0x0000000au, 0x0000000bu,
+-    0x00000001u, 0x0004002bu, 0x00000006u, 0x0000000cu, 0x00000000u, 0x00040020u,
+-    0x0000000du, 0x00000001u, 0x00000006u, 0x0006001eu, 0x00000011u, 0x00000006u,
+-    0x00000006u, 0x00000006u, 0x00000006u, 0x00040020u, 0x00000012u, 0x00000009u,
+-    0x00000011u, 0x0004003bu, 0x00000012u, 0x00000013u, 0x00000009u, 0x00040015u,
+-    0x00000014u, 0x00000020u, 0x00000001u, 0x0004002bu, 0x00000014u, 0x00000015u,
+-    0x00000000u, 0x00040020u, 0x00000016u, 0x00000009u, 0x00000006u, 0x00020014u,
+-    0x00000019u, 0x0004002bu, 0x00000014u, 0x0000001fu, 0x00000001u, 0x0004002bu,
+-    0x00000006u, 0x0000002cu, 0x00000001u, 0x0004002bu, 0x00000014u, 0x00000039u,
+-    0x00000002u, 0x00030016u, 0x00000051u, 0x00000020u, 0x00040020u, 0x00000052u,
+-    0x00000007u, 0x00000051u, 0x0003001du, 0x00000054u, 0x00000051u, 0x0003001eu,
+-    0x00000055u, 0x00000054u, 0x00040020u, 0x00000056u, 0x00000002u, 0x00000055u,
+-    0x0004003bu, 0x00000056u, 0x00000057u, 0x00000002u, 0x00040020u, 0x00000059u,
+-    0x00000002u, 0x00000051u, 0x0003001du, 0x0000005du, 0x00000051u, 0x0003001eu,
+-    0x0000005eu, 0x0000005du, 0x00040020u, 0x0000005fu, 0x00000002u, 0x0000005eu,
+-    0x0004003bu, 0x0000005fu, 0x00000060u, 0x00000002u, 0x0003001du, 0x00000064u,
+-    0x00000051u, 0x0003001eu, 0x00000065u, 0x00000064u, 0x00040020u, 0x00000066u,
+-    0x00000002u, 0x00000065u, 0x0004003bu, 0x00000066u, 0x00000067u, 0x00000002u,
+-    0x0004002bu, 0x00000014u, 0x00000069u, 0x00000003u, 0x0004002bu, 0x00000006u,
+-    0x00000079u, 0x00000100u, 0x0006002cu, 0x00000009u, 0x0000007au, 0x00000079u,
+-    0x0000002cu, 0x0000002cu, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+-    0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000007u, 0x00000008u,
+-    0x00000007u, 0x0004003bu, 0x00000007u, 0x0000001eu, 0x00000007u, 0x0004003bu,
+-    0x00000007u, 0x00000025u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000002eu,
+-    0x00000007u, 0x0004003bu, 0x00000007u, 0x00000038u, 0x00000007u, 0x0004003bu,
+-    0x00000007u, 0x0000003fu, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000047u,
+-    0x00000007u, 0x0004003bu, 0x00000052u, 0x00000053u, 0x00000007u, 0x0004003bu,
+-    0x00000052u, 0x0000005cu, 0x00000007u, 0x0004003bu, 0x00000052u, 0x0000006du,
+-    0x00000007u, 0x00050041u, 0x0000000du, 0x0000000eu, 0x0000000bu, 0x0000000cu,
+-    0x0004003du, 0x00000006u, 0x0000000fu, 0x0000000eu, 0x0003003eu, 0x00000008u,
+-    0x0000000fu, 0x0004003du, 0x00000006u, 0x00000010u, 0x00000008u, 0x00050041u,
+-    0x00000016u, 0x00000017u, 0x00000013u, 0x00000015u, 0x0004003du, 0x00000006u,
+-    0x00000018u, 0x00000017u, 0x000500aeu, 0x00000019u, 0x0000001au, 0x00000010u,
+-    0x00000018u, 0x000300f7u, 0x0000001cu, 0x00000000u, 0x000400fau, 0x0000001au,
+-    0x0000001bu, 0x0000001cu, 0x000200f8u, 0x0000001bu, 0x000100fdu, 0x000200f8u,
+-    0x0000001cu, 0x00050041u, 0x00000016u, 0x00000020u, 0x00000013u, 0x0000001fu,
+-    0x0004003du, 0x00000006u, 0x00000021u, 0x00000020u, 0x00050041u, 0x00000016u,
+-    0x00000022u, 0x00000013u, 0x00000015u, 0x0004003du, 0x00000006u, 0x00000023u,
+-    0x00000022u, 0x000500aau, 0x00000019u, 0x00000024u, 0x00000021u, 0x00000023u,
+-    0x000300f7u, 0x00000027u, 0x00000000u, 0x000400fau, 0x00000024u, 0x00000026u,
+-    0x00000029u, 0x000200f8u, 0x00000026u, 0x0004003du, 0x00000006u, 0x00000028u,
+-    0x00000008u, 0x0003003eu, 0x00000025u, 0x00000028u, 0x000200f9u, 0x00000027u,
+-    0x000200f8u, 0x00000029u, 0x00050041u, 0x00000016u, 0x0000002au, 0x00000013u,
+-    0x0000001fu, 0x0004003du, 0x00000006u, 0x0000002bu, 0x0000002au, 0x000500aau,
+-    0x00000019u, 0x0000002du, 0x0000002bu, 0x0000002cu, 0x000300f7u, 0x00000030u,
+-    0x00000000u, 0x000400fau, 0x0000002du, 0x0000002fu, 0x00000031u, 0x000200f8u,
+-    0x0000002fu, 0x0003003eu, 0x0000002eu, 0x0000000cu, 0x000200f9u, 0x00000030u,
+-    0x000200f8u, 0x00000031u, 0x0004003du, 0x00000006u, 0x00000032u, 0x00000008u,
+-    0x00050041u, 0x00000016u, 0x00000033u, 0x00000013u, 0x0000001fu, 0x0004003du,
+-    0x00000006u, 0x00000034u, 0x00000033u, 0x00050089u, 0x00000006u, 0x00000035u,
+-    0x00000032u, 0x00000034u, 0x0003003eu, 0x0000002eu, 0x00000035u, 0x000200f9u,
+-    0x00000030u, 0x000200f8u, 0x00000030u, 0x0004003du, 0x00000006u, 0x00000036u,
+-    0x0000002eu, 0x0003003eu, 0x00000025u, 0x00000036u, 0x000200f9u, 0x00000027u,
+-    0x000200f8u, 0x00000027u, 0x0004003du, 0x00000006u, 0x00000037u, 0x00000025u,
+-    0x0003003eu, 0x0000001eu, 0x00000037u, 0x00050041u, 0x00000016u, 0x0000003au,
+-    0x00000013u, 0x00000039u, 0x0004003du, 0x00000006u, 0x0000003bu, 0x0000003au,
+-    0x00050041u, 0x00000016u, 0x0000003cu, 0x00000013u, 0x00000015u, 0x0004003du,
+-    0x00000006u, 0x0000003du, 0x0000003cu, 0x000500aau, 0x00000019u, 0x0000003eu,
+-    0x0000003bu, 0x0000003du, 0x000300f7u, 0x00000041u, 0x00000000u, 0x000400fau,
+-    0x0000003eu, 0x00000040u, 0x00000043u, 0x000200f8u, 0x00000040u, 0x0004003du,
+-    0x00000006u, 0x00000042u, 0x00000008u, 0x0003003eu, 0x0000003fu, 0x00000042u,
+-    0x000200f9u, 0x00000041u, 0x000200f8u, 0x00000043u, 0x00050041u, 0x00000016u,
+-    0x00000044u, 0x00000013u, 0x00000039u, 0x0004003du, 0x00000006u, 0x00000045u,
+-    0x00000044u, 0x000500aau, 0x00000019u, 0x00000046u, 0x00000045u, 0x0000002cu,
+-    0x000300f7u, 0x00000049u, 0x00000000u, 0x000400fau, 0x00000046u, 0x00000048u,
+-    0x0000004au, 0x000200f8u, 0x00000048u, 0x0003003eu, 0x00000047u, 0x0000000cu,
+-    0x000200f9u, 0x00000049u, 0x000200f8u, 0x0000004au, 0x0004003du, 0x00000006u,
+-    0x0000004bu, 0x00000008u, 0x00050041u, 0x00000016u, 0x0000004cu, 0x00000013u,
+-    0x00000039u, 0x0004003du, 0x00000006u, 0x0000004du, 0x0000004cu, 0x00050089u,
+-    0x00000006u, 0x0000004eu, 0x0000004bu, 0x0000004du, 0x0003003eu, 0x00000047u,
+-    0x0000004eu, 0x000200f9u, 0x00000049u, 0x000200f8u, 0x00000049u, 0x0004003du,
+-    0x00000006u, 0x0000004fu, 0x00000047u, 0x0003003eu, 0x0000003fu, 0x0000004fu,
+-    0x000200f9u, 0x00000041u, 0x000200f8u, 0x00000041u, 0x0004003du, 0x00000006u,
+-    0x00000050u, 0x0000003fu, 0x0003003eu, 0x00000038u, 0x00000050u, 0x0004003du,
+-    0x00000006u, 0x00000058u, 0x0000001eu, 0x00060041u, 0x00000059u, 0x0000005au,
+-    0x00000057u, 0x00000015u, 0x00000058u, 0x0004003du, 0x00000051u, 0x0000005bu,
+-    0x0000005au, 0x0003003eu, 0x00000053u, 0x0000005bu, 0x0004003du, 0x00000006u,
+-    0x00000061u, 0x00000038u, 0x00060041u, 0x00000059u, 0x00000062u, 0x00000060u,
+-    0x00000015u, 0x00000061u, 0x0004003du, 0x00000051u, 0x00000063u, 0x00000062u,
+-    0x0003003eu, 0x0000005cu, 0x00000063u, 0x0004003du, 0x00000006u, 0x00000068u,
+-    0x00000008u, 0x00050041u, 0x00000016u, 0x0000006au, 0x00000013u, 0x00000069u,
+-    0x0004003du, 0x00000006u, 0x0000006bu, 0x0000006au, 0x000500aau, 0x00000019u,
+-    0x0000006cu, 0x0000006bu, 0x0000000cu, 0x000300f7u, 0x0000006fu, 0x00000000u,
+-    0x000400fau, 0x0000006cu, 0x0000006eu, 0x00000073u, 0x000200f8u, 0x0000006eu,
+-    0x0004003du, 0x00000051u, 0x00000070u, 0x00000053u, 0x0004003du, 0x00000051u,
+-    0x00000071u, 0x0000005cu, 0x00050081u, 0x00000051u, 0x00000072u, 0x00000070u,
+-    0x00000071u, 0x0003003eu, 0x0000006du, 0x00000072u, 0x000200f9u, 0x0000006fu,
+-    0x000200f8u, 0x00000073u, 0x0004003du, 0x00000051u, 0x00000074u, 0x00000053u,
+-    0x0004003du, 0x00000051u, 0x00000075u, 0x0000005cu, 0x00050085u, 0x00000051u,
+-    0x00000076u, 0x00000074u, 0x00000075u, 0x0003003eu, 0x0000006du, 0x00000076u,
+-    0x000200f9u, 0x0000006fu, 0x000200f8u, 0x0000006fu, 0x0004003du, 0x00000051u,
+-    0x00000077u, 0x0000006du, 0x00060041u, 0x00000059u, 0x00000078u, 0x00000067u,
+-    0x00000015u, 0x00000068u, 0x0003003eu, 0x00000078u, 0x00000077u, 0x000100fdu,
+-    0x00010038u,
+-};
++#include "core/providers/vulkan/vulkan_elementwise_spirv.inc"
+ 
+ struct ElementwisePushConstants {
+   uint32_t element_count;
+@@ -198,6 +61,19 @@ std::mutex& VulkanPhaseTimingMutex() {
+   return mutex;
+ }
+ 
++const char* ElementwiseOpName(VulkanElementwiseOp op) {
++  if (op == VulkanElementwiseOp::Add) {
++    return "Add";
++  }
++  if (op == VulkanElementwiseOp::Mul) {
++    return "Mul";
++  }
++  if (op == VulkanElementwiseOp::Div) {
++    return "Div";
++  }
++  return "Unknown";
++}
++
+ void AppendVulkanPhaseTiming(const char* op,
+                              uint32_t elements,
+                              VkDeviceSize input_bytes,
+@@ -674,7 +550,7 @@ Status VulkanElementwiseRuntime::Compute(const float* a,
+ 
+   if (status.IsOK()) {
+     output_info = {y_buffer_.buffer, y_buffer_.mapped, y_size, device_, fence_, !materialize_output};
+-    AppendVulkanPhaseTiming(op == VulkanElementwiseOp::Add ? "Add" : "Mul",
++    AppendVulkanPhaseTiming(ElementwiseOpName(op),
+                             shape.element_count,
+                             (use_resident_a ? 0 : a_size) + (use_resident_b ? 0 : b_size),
+                             y_size,
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
+index 8fbd898..cdfc536 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
+@@ -16,6 +16,7 @@ namespace vulkan {
+ enum class VulkanElementwiseOp : uint32_t {
+   Add = 0,
+   Mul = 1,
++  Div = 2,
+ };
+ 
+ struct VulkanElementwiseShape {
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_elementwise_spirv.inc b/onnxruntime/core/providers/vulkan/vulkan_elementwise_spirv.inc
+new file mode 100644
+index 0000000..c25d087
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_spirv.inc
+@@ -0,0 +1,139 @@
++static constexpr uint32_t kElementwiseSpirv[] = {
++    0x07230203u, 0x00010000u, 0x0008000bu, 0x0000007bu, 0x00000000u, 0x00020011u,
++    0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
++    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u,
++    0x00000004u, 0x6e69616du, 0x00000000u, 0x00000025u, 0x00060010u, 0x00000004u,
++    0x00000011u, 0x00000100u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u,
++    0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00080005u,
++    0x0000000cu, 0x75706e69u, 0x6e695f74u, 0x28786564u, 0x753b3175u, 0x31753b31u,
++    0x0000003bu, 0x00060005u, 0x00000009u, 0x7074756fu, 0x695f7475u, 0x7865646eu,
++    0x00000000u, 0x00050005u, 0x0000000au, 0x75706e69u, 0x69735f74u, 0x0000657au,
++    0x00060005u, 0x0000000bu, 0x6d656c65u, 0x5f746e65u, 0x6e756f63u, 0x00000074u,
++    0x00030005u, 0x00000022u, 0x00786469u, 0x00080005u, 0x00000025u, 0x475f6c67u,
++    0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00040005u,
++    0x0000002au, 0x61726150u, 0x0000736du, 0x00070006u, 0x0000002au, 0x00000000u,
++    0x6d656c65u, 0x5f746e65u, 0x6e756f63u, 0x00000074u, 0x00050006u, 0x0000002au,
++    0x00000001u, 0x69735f61u, 0x0000657au, 0x00050006u, 0x0000002au, 0x00000002u,
++    0x69735f62u, 0x0000657au, 0x00040006u, 0x0000002au, 0x00000003u, 0x0000706fu,
++    0x00040005u, 0x0000002cu, 0x61726170u, 0x0000736du, 0x00030005u, 0x00000038u,
++    0x00007661u, 0x00040005u, 0x0000003au, 0x66754241u, 0x00726566u, 0x00040006u,
++    0x0000003au, 0x00000000u, 0x00000061u, 0x00030005u, 0x0000003cu, 0x00000000u,
++    0x00040005u, 0x0000003eu, 0x61726170u, 0x0000006du, 0x00040005u, 0x00000040u,
++    0x61726170u, 0x0000006du, 0x00040005u, 0x00000043u, 0x61726170u, 0x0000006du,
++    0x00030005u, 0x0000004au, 0x00007662u, 0x00040005u, 0x0000004cu, 0x66754242u,
++    0x00726566u, 0x00040006u, 0x0000004cu, 0x00000000u, 0x00000062u, 0x00030005u,
++    0x0000004eu, 0x00000000u, 0x00040005u, 0x00000050u, 0x61726170u, 0x0000006du,
++    0x00040005u, 0x00000052u, 0x61726170u, 0x0000006du, 0x00040005u, 0x00000055u,
++    0x61726170u, 0x0000006du, 0x00040005u, 0x00000061u, 0x75736572u, 0x0000746cu,
++    0x00040005u, 0x00000073u, 0x66754259u, 0x00726566u, 0x00040006u, 0x00000073u,
++    0x00000000u, 0x00000079u, 0x00030005u, 0x00000075u, 0x00000000u, 0x00040047u,
++    0x00000025u, 0x0000000bu, 0x0000001cu, 0x00030047u, 0x0000002au, 0x00000002u,
++    0x00050048u, 0x0000002au, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u,
++    0x0000002au, 0x00000001u, 0x00000023u, 0x00000004u, 0x00050048u, 0x0000002au,
++    0x00000002u, 0x00000023u, 0x00000008u, 0x00050048u, 0x0000002au, 0x00000003u,
++    0x00000023u, 0x0000000cu, 0x00040047u, 0x00000039u, 0x00000006u, 0x00000004u,
++    0x00030047u, 0x0000003au, 0x00000003u, 0x00040048u, 0x0000003au, 0x00000000u,
++    0x00000018u, 0x00050048u, 0x0000003au, 0x00000000u, 0x00000023u, 0x00000000u,
++    0x00030047u, 0x0000003cu, 0x00000018u, 0x00040047u, 0x0000003cu, 0x00000021u,
++    0x00000000u, 0x00040047u, 0x0000003cu, 0x00000022u, 0x00000000u, 0x00040047u,
++    0x0000004bu, 0x00000006u, 0x00000004u, 0x00030047u, 0x0000004cu, 0x00000003u,
++    0x00040048u, 0x0000004cu, 0x00000000u, 0x00000018u, 0x00050048u, 0x0000004cu,
++    0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x0000004eu, 0x00000018u,
++    0x00040047u, 0x0000004eu, 0x00000021u, 0x00000001u, 0x00040047u, 0x0000004eu,
++    0x00000022u, 0x00000000u, 0x00040047u, 0x00000072u, 0x00000006u, 0x00000004u,
++    0x00030047u, 0x00000073u, 0x00000003u, 0x00050048u, 0x00000073u, 0x00000000u,
++    0x00000023u, 0x00000000u, 0x00040047u, 0x00000075u, 0x00000021u, 0x00000002u,
++    0x00040047u, 0x00000075u, 0x00000022u, 0x00000000u, 0x00040047u, 0x0000007au,
++    0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
++    0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040020u,
++    0x00000007u, 0x00000007u, 0x00000006u, 0x00060021u, 0x00000008u, 0x00000006u,
++    0x00000007u, 0x00000007u, 0x00000007u, 0x00020014u, 0x00000010u, 0x0004002bu,
++    0x00000006u, 0x00000017u, 0x00000001u, 0x0004002bu, 0x00000006u, 0x0000001bu,
++    0x00000000u, 0x00040017u, 0x00000023u, 0x00000006u, 0x00000003u, 0x00040020u,
++    0x00000024u, 0x00000001u, 0x00000023u, 0x0004003bu, 0x00000024u, 0x00000025u,
++    0x00000001u, 0x00040020u, 0x00000026u, 0x00000001u, 0x00000006u, 0x0006001eu,
++    0x0000002au, 0x00000006u, 0x00000006u, 0x00000006u, 0x00000006u, 0x00040020u,
++    0x0000002bu, 0x00000009u, 0x0000002au, 0x0004003bu, 0x0000002bu, 0x0000002cu,
++    0x00000009u, 0x00040015u, 0x0000002du, 0x00000020u, 0x00000001u, 0x0004002bu,
++    0x0000002du, 0x0000002eu, 0x00000000u, 0x00040020u, 0x0000002fu, 0x00000009u,
++    0x00000006u, 0x00030016u, 0x00000036u, 0x00000020u, 0x00040020u, 0x00000037u,
++    0x00000007u, 0x00000036u, 0x0003001du, 0x00000039u, 0x00000036u, 0x0003001eu,
++    0x0000003au, 0x00000039u, 0x00040020u, 0x0000003bu, 0x00000002u, 0x0000003au,
++    0x0004003bu, 0x0000003bu, 0x0000003cu, 0x00000002u, 0x0004002bu, 0x0000002du,
++    0x0000003du, 0x00000001u, 0x00040020u, 0x00000047u, 0x00000002u, 0x00000036u,
++    0x0003001du, 0x0000004bu, 0x00000036u, 0x0003001eu, 0x0000004cu, 0x0000004bu,
++    0x00040020u, 0x0000004du, 0x00000002u, 0x0000004cu, 0x0004003bu, 0x0000004du,
++    0x0000004eu, 0x00000002u, 0x0004002bu, 0x0000002du, 0x0000004fu, 0x00000002u,
++    0x0004002bu, 0x0000002du, 0x0000005bu, 0x00000003u, 0x0003001du, 0x00000072u,
++    0x00000036u, 0x0003001eu, 0x00000073u, 0x00000072u, 0x00040020u, 0x00000074u,
++    0x00000002u, 0x00000073u, 0x0004003bu, 0x00000074u, 0x00000075u, 0x00000002u,
++    0x0004002bu, 0x00000006u, 0x00000079u, 0x00000100u, 0x0006002cu, 0x00000023u,
++    0x0000007au, 0x00000079u, 0x00000017u, 0x00000017u, 0x00050036u, 0x00000002u,
++    0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu,
++    0x00000007u, 0x00000022u, 0x00000007u, 0x0004003bu, 0x00000037u, 0x00000038u,
++    0x00000007u, 0x0004003bu, 0x00000007u, 0x0000003eu, 0x00000007u, 0x0004003bu,
++    0x00000007u, 0x00000040u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000043u,
++    0x00000007u, 0x0004003bu, 0x00000037u, 0x0000004au, 0x00000007u, 0x0004003bu,
++    0x00000007u, 0x00000050u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000052u,
++    0x00000007u, 0x0004003bu, 0x00000007u, 0x00000055u, 0x00000007u, 0x0004003bu,
++    0x00000037u, 0x00000061u, 0x00000007u, 0x00050041u, 0x00000026u, 0x00000027u,
++    0x00000025u, 0x0000001bu, 0x0004003du, 0x00000006u, 0x00000028u, 0x00000027u,
++    0x0003003eu, 0x00000022u, 0x00000028u, 0x0004003du, 0x00000006u, 0x00000029u,
++    0x00000022u, 0x00050041u, 0x0000002fu, 0x00000030u, 0x0000002cu, 0x0000002eu,
++    0x0004003du, 0x00000006u, 0x00000031u, 0x00000030u, 0x000500aeu, 0x00000010u,
++    0x00000032u, 0x00000029u, 0x00000031u, 0x000300f7u, 0x00000034u, 0x00000000u,
++    0x000400fau, 0x00000032u, 0x00000033u, 0x00000034u, 0x000200f8u, 0x00000033u,
++    0x000100fdu, 0x000200f8u, 0x00000034u, 0x0004003du, 0x00000006u, 0x0000003fu,
++    0x00000022u, 0x0003003eu, 0x0000003eu, 0x0000003fu, 0x00050041u, 0x0000002fu,
++    0x00000041u, 0x0000002cu, 0x0000003du, 0x0004003du, 0x00000006u, 0x00000042u,
++    0x00000041u, 0x0003003eu, 0x00000040u, 0x00000042u, 0x00050041u, 0x0000002fu,
++    0x00000044u, 0x0000002cu, 0x0000002eu, 0x0004003du, 0x00000006u, 0x00000045u,
++    0x00000044u, 0x0003003eu, 0x00000043u, 0x00000045u, 0x00070039u, 0x00000006u,
++    0x00000046u, 0x0000000cu, 0x0000003eu, 0x00000040u, 0x00000043u, 0x00060041u,
++    0x00000047u, 0x00000048u, 0x0000003cu, 0x0000002eu, 0x00000046u, 0x0004003du,
++    0x00000036u, 0x00000049u, 0x00000048u, 0x0003003eu, 0x00000038u, 0x00000049u,
++    0x0004003du, 0x00000006u, 0x00000051u, 0x00000022u, 0x0003003eu, 0x00000050u,
++    0x00000051u, 0x00050041u, 0x0000002fu, 0x00000053u, 0x0000002cu, 0x0000004fu,
++    0x0004003du, 0x00000006u, 0x00000054u, 0x00000053u, 0x0003003eu, 0x00000052u,
++    0x00000054u, 0x00050041u, 0x0000002fu, 0x00000056u, 0x0000002cu, 0x0000002eu,
++    0x0004003du, 0x00000006u, 0x00000057u, 0x00000056u, 0x0003003eu, 0x00000055u,
++    0x00000057u, 0x00070039u, 0x00000006u, 0x00000058u, 0x0000000cu, 0x00000050u,
++    0x00000052u, 0x00000055u, 0x00060041u, 0x00000047u, 0x00000059u, 0x0000004eu,
++    0x0000002eu, 0x00000058u, 0x0004003du, 0x00000036u, 0x0000005au, 0x00000059u,
++    0x0003003eu, 0x0000004au, 0x0000005au, 0x00050041u, 0x0000002fu, 0x0000005cu,
++    0x0000002cu, 0x0000005bu, 0x0004003du, 0x00000006u, 0x0000005du, 0x0000005cu,
++    0x000500aau, 0x00000010u, 0x0000005eu, 0x0000005du, 0x0000001bu, 0x000300f7u,
++    0x00000060u, 0x00000000u, 0x000400fau, 0x0000005eu, 0x0000005fu, 0x00000065u,
++    0x000200f8u, 0x0000005fu, 0x0004003du, 0x00000036u, 0x00000062u, 0x00000038u,
++    0x0004003du, 0x00000036u, 0x00000063u, 0x0000004au, 0x00050081u, 0x00000036u,
++    0x00000064u, 0x00000062u, 0x00000063u, 0x0003003eu, 0x00000061u, 0x00000064u,
++    0x000200f9u, 0x00000060u, 0x000200f8u, 0x00000065u, 0x00050041u, 0x0000002fu,
++    0x00000066u, 0x0000002cu, 0x0000005bu, 0x0004003du, 0x00000006u, 0x00000067u,
++    0x00000066u, 0x000500aau, 0x00000010u, 0x00000068u, 0x00000067u, 0x00000017u,
++    0x000300f7u, 0x0000006au, 0x00000000u, 0x000400fau, 0x00000068u, 0x00000069u,
++    0x0000006eu, 0x000200f8u, 0x00000069u, 0x0004003du, 0x00000036u, 0x0000006bu,
++    0x00000038u, 0x0004003du, 0x00000036u, 0x0000006cu, 0x0000004au, 0x00050085u,
++    0x00000036u, 0x0000006du, 0x0000006bu, 0x0000006cu, 0x0003003eu, 0x00000061u,
++    0x0000006du, 0x000200f9u, 0x0000006au, 0x000200f8u, 0x0000006eu, 0x0004003du,
++    0x00000036u, 0x0000006fu, 0x00000038u, 0x0004003du, 0x00000036u, 0x00000070u,
++    0x0000004au, 0x00050088u, 0x00000036u, 0x00000071u, 0x0000006fu, 0x00000070u,
++    0x0003003eu, 0x00000061u, 0x00000071u, 0x000200f9u, 0x0000006au, 0x000200f8u,
++    0x0000006au, 0x000200f9u, 0x00000060u, 0x000200f8u, 0x00000060u, 0x0004003du,
++    0x00000006u, 0x00000076u, 0x00000022u, 0x0004003du, 0x00000036u, 0x00000077u,
++    0x00000061u, 0x00060041u, 0x00000047u, 0x00000078u, 0x00000075u, 0x0000002eu,
++    0x00000076u, 0x0003003eu, 0x00000078u, 0x00000077u, 0x000100fdu, 0x00010038u,
++    0x00050036u, 0x00000006u, 0x0000000cu, 0x00000000u, 0x00000008u, 0x00030037u,
++    0x00000007u, 0x00000009u, 0x00030037u, 0x00000007u, 0x0000000au, 0x00030037u,
++    0x00000007u, 0x0000000bu, 0x000200f8u, 0x0000000du, 0x0004003du, 0x00000006u,
++    0x0000000eu, 0x0000000au, 0x0004003du, 0x00000006u, 0x0000000fu, 0x0000000bu,
++    0x000500aau, 0x00000010u, 0x00000011u, 0x0000000eu, 0x0000000fu, 0x000300f7u,
++    0x00000013u, 0x00000000u, 0x000400fau, 0x00000011u, 0x00000012u, 0x00000013u,
++    0x000200f8u, 0x00000012u, 0x0004003du, 0x00000006u, 0x00000014u, 0x00000009u,
++    0x000200feu, 0x00000014u, 0x000200f8u, 0x00000013u, 0x0004003du, 0x00000006u,
++    0x00000016u, 0x0000000au, 0x000500aau, 0x00000010u, 0x00000018u, 0x00000016u,
++    0x00000017u, 0x000300f7u, 0x0000001au, 0x00000000u, 0x000400fau, 0x00000018u,
++    0x00000019u, 0x0000001au, 0x000200f8u, 0x00000019u, 0x000200feu, 0x0000001bu,
++    0x000200f8u, 0x0000001au, 0x0004003du, 0x00000006u, 0x0000001du, 0x00000009u,
++    0x0004003du, 0x00000006u, 0x0000001eu, 0x0000000au, 0x00050089u, 0x00000006u,
++    0x0000001fu, 0x0000001du, 0x0000001eu, 0x000200feu, 0x0000001fu, 0x00010038u,
++};
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+index 4085c5b..d74fb92 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -30,6 +30,8 @@ namespace {
+ #if defined(__linux__)
+ using VkGetInstanceProcAddrFn = PFN_vkGetInstanceProcAddr;
+ 
++bool IsSupportedProjectionAttentionMatMulNode(const Node& node);
++
+ bool IsTensorInputType(const Node& node, size_t input_index, int32_t elem_type) {
+   if (node.InputDefs().size() <= input_index || node.InputDefs()[input_index]->TypeAsProto() == nullptr ||
+       !node.InputDefs()[input_index]->TypeAsProto()->has_tensor_type()) {
+@@ -47,6 +49,17 @@ bool IsInt64TensorInput(const Node& node, size_t input_index) {
+   return IsTensorInputType(node, input_index, ONNX_NAMESPACE::TensorProto_DataType_INT64);
+ }
+ 
++bool IsFloatTensorInputOrInitializer(const GraphViewer& graph, const Node& node, size_t input_index) {
++  if (IsFloatTensorInput(node, input_index)) {
++    return true;
++  }
++  if (node.InputDefs().size() <= input_index) {
++    return false;
++  }
++  const auto* initializer = graph.GetConstantInitializer(node.InputDefs()[input_index]->Name(), true);
++  return initializer != nullptr && initializer->data_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
++}
++
+ bool HasSupportedProjectionProducer(const GraphViewer& graph, const Node& node, size_t input_index) {
+   if (node.InputDefs().size() <= input_index) {
+     return false;
+@@ -63,6 +76,24 @@ bool UseVulkanAdjacentGlue() {
+   return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+ }
+ 
++bool UseVulkanAttentionAdjacentAdd() {
++  const char* value = std::getenv("PARAKEET_VULKAN_ATTENTION_ADJACENT_ADD");
++  return value != nullptr && value[0] != '\0' && std::string(value) != "0";
++}
++
++bool UseVulkanAttentionAdjacentAddDiv() {
++  const char* value = std::getenv("PARAKEET_VULKAN_ATTENTION_ADJACENT_ADD_DIV");
++  return value != nullptr && value[0] != '\0' && std::string(value) != "0";
++}
++
++bool HasSupportedAttentionProducer(const GraphViewer& graph, const Node& node, size_t input_index) {
++  if (node.InputDefs().size() <= input_index) {
++    return false;
++  }
++  const Node* producer = graph.GetProducerNode(node.InputDefs()[input_index]->Name());
++  return producer != nullptr && IsSupportedProjectionAttentionMatMulNode(*producer);
++}
++
+ bool IsSupportedAdjacentElementwiseNode(const GraphViewer& graph, const Node& node) {
+   if ((node.OpType() != "Add" && node.OpType() != "Mul") || node.Domain() != kOnnxDomain) {
+     return false;
+@@ -78,6 +109,33 @@ bool IsSupportedAdjacentReshapeNode(const GraphViewer& graph, const Node& node)
+   return IsFloatTensorInput(node, 0) && IsInt64TensorInput(node, 1) && HasSupportedProjectionProducer(graph, node, 0);
+ }
+ 
++bool IsSupportedAttentionAdjacentAddNode(const GraphViewer& graph, const Node& node) {
++  if (node.OpType() != "Add" || node.Domain() != kOnnxDomain) {
++    return false;
++  }
++  return IsFloatTensorInputOrInitializer(graph, node, 0) &&
++         IsFloatTensorInputOrInitializer(graph, node, 1) &&
++         (HasSupportedAttentionProducer(graph, node, 0) || HasSupportedAttentionProducer(graph, node, 1));
++}
++
++bool HasSupportedAttentionAdjacentAddProducer(const GraphViewer& graph, const Node& node, size_t input_index) {
++  if (node.InputDefs().size() <= input_index) {
++    return false;
++  }
++  const Node* producer = graph.GetProducerNode(node.InputDefs()[input_index]->Name());
++  return producer != nullptr && IsSupportedAttentionAdjacentAddNode(graph, *producer);
++}
++
++bool IsSupportedAttentionAdjacentDivNode(const GraphViewer& graph, const Node& node) {
++  if (node.OpType() != "Div" || node.Domain() != kOnnxDomain) {
++    return false;
++  }
++  return IsFloatTensorInputOrInitializer(graph, node, 0) &&
++         IsFloatTensorInputOrInitializer(graph, node, 1) &&
++         (HasSupportedAttentionAdjacentAddProducer(graph, node, 0) ||
++          HasSupportedAttentionAdjacentAddProducer(graph, node, 1));
++}
++
+ bool IsSupportedProjectionFusedElementwiseNode(const Node& node) {
+   if (node.Domain() != kMSDomain) {
+     return false;
+@@ -234,6 +292,10 @@ std::vector<std::unique_ptr<ComputeCapability>> VulkanExecutionProvider::GetCapa
+       }
+     } else if (UseVulkanAdjacentGlue() && (node.OpType() == "Add" || node.OpType() == "Mul")) {
+       supported = IsSupportedAdjacentElementwiseNode(graph, node);
++    } else if ((UseVulkanAttentionAdjacentAdd() || UseVulkanAttentionAdjacentAddDiv()) && node.OpType() == "Add") {
++      supported = IsSupportedAttentionAdjacentAddNode(graph, node);
++    } else if (UseVulkanAttentionAdjacentAddDiv() && node.OpType() == "Div") {
++      supported = IsSupportedAttentionAdjacentDivNode(graph, node);
+     } else if (UseVulkanAdjacentGlue() && node.OpType() == "Reshape") {
+       supported = IsSupportedAdjacentReshapeNode(graph, node);
+     } else if (IsSupportedProjectionFusedElementwiseNode(node) ||
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index db83dfb..b86feb6 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -308,6 +308,20 @@ bool AllDirectOutputConsumersAreVulkan(const Node& node) {
+   return has_consumer;
+ }
+ 
++bool AllDirectDataConsumersAreVulkan(const Node& node) {
++  bool has_data_consumer = false;
++  for (auto it = node.OutputNodesBegin(); it != node.OutputNodesEnd(); ++it) {
++    if (it->Domain() == kOnnxDomain && it->OpType() == "Shape") {
++      continue;
++    }
++    has_data_consumer = true;
++    if (it->GetExecutionProviderType() != kVulkanExecutionProvider) {
++      return false;
++    }
++  }
++  return has_data_consumer;
++}
++
+ template <typename NodeArgContainer>
+ const std::string* TensorArgName(const NodeArgContainer& tensors, size_t index) {
+   if (index >= tensors.size()) {
+@@ -354,6 +368,8 @@ Status ComputeHostElementwise(const float* a,
+       y[i] = av + bv;
+     } else if (op == vulkan::VulkanElementwiseOp::Mul) {
+       y[i] = av * bv;
++    } else if (op == vulkan::VulkanElementwiseOp::Div) {
++      y[i] = av / bv;
+     } else {
+       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "unsupported Vulkan host elementwise op");
+     }
+@@ -468,6 +484,19 @@ Status ComputeHostProjectionAttentionMatMul(const float* lhs,
+                          "VulkanProjectionAttentionMatMul only supports audited perms [0,2,3,1] and [0,2,1,3]");
+ }
+ 
++const char* ElementwiseOpName(vulkan::VulkanElementwiseOp op) {
++  if (op == vulkan::VulkanElementwiseOp::Add) {
++    return "Add";
++  }
++  if (op == vulkan::VulkanElementwiseOp::Mul) {
++    return "Mul";
++  }
++  if (op == vulkan::VulkanElementwiseOp::Div) {
++    return "Div";
++  }
++  return "Unknown";
++}
++
+ const char* FusedElementwiseOpName(vulkan::VulkanElementwiseOp op) {
+   if (op == vulkan::VulkanElementwiseOp::Add) {
+     return "VulkanProjectionFusedAdd";
+@@ -626,8 +655,11 @@ class VulkanElementwise : public OpKernel {
+         a_name != nullptr ? *a_name : empty_name, a->Shape().Size());
+     auto resident_b_entry = LookupVulkanMatMulResidency(
+         b_name != nullptr ? *b_name : empty_name, b->Shape().Size());
+-    const bool use_device_elementwise = op_ == vulkan::VulkanElementwiseOp::Mul && !materialize_output &&
+-                                        (resident_a_entry.has_value() || resident_b_entry.has_value());
++    const bool has_resident_input = resident_a_entry.has_value() || resident_b_entry.has_value();
++    const bool use_device_elementwise =
++        (op_ == vulkan::VulkanElementwiseOp::Div && has_resident_input) ||
++        ((op_ == vulkan::VulkanElementwiseOp::Add || op_ == vulkan::VulkanElementwiseOp::Mul) &&
++         !materialize_output && has_resident_input);
+ 
+     float* y_data = y->MutableData<float>();
+     if (use_device_elementwise) {
+@@ -653,7 +685,7 @@ class VulkanElementwise : public OpKernel {
+           output_tensor_name,
+           VulkanMatMulResidencyEntry{output_info.buffer, output_info.mapped, output_info.size,
+                                      output_info.device, output_info.fence, output_info.wait_pending});
+-      AppendVulkanResidencyTrace(op_ == vulkan::VulkanElementwiseOp::Add ? "Add" : "Mul",
++      AppendVulkanResidencyTrace(ElementwiseOpName(op_),
+                                  a->Data<float>(), b->Data<float>(), y_data,
+                                  a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), false, false);
+       return Status::OK();
+@@ -667,7 +699,7 @@ class VulkanElementwise : public OpKernel {
+         b_name != nullptr ? *b_name : empty_name, b->Data<float>(), b->Shape().Size(), b_data));
+     ORT_RETURN_IF_ERROR(ComputeHostElementwise(a_data, b_data, y_data, *shape, op_));
+     ClearVulkanMatMulResidency(output_tensor_name);
+-    AppendVulkanResidencyTrace(op_ == vulkan::VulkanElementwiseOp::Add ? "Add" : "Mul",
++    AppendVulkanResidencyTrace(ElementwiseOpName(op_),
+                                a_data, b_data, y_data,
+                                a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), true, false);
+     return Status::OK();
+@@ -689,6 +721,11 @@ class VulkanMul final : public VulkanElementwise {
+   explicit VulkanMul(const OpKernelInfo& info) : VulkanElementwise(info, vulkan::VulkanElementwiseOp::Mul) {}
+ };
+ 
++class VulkanDiv final : public VulkanElementwise {
++ public:
++  explicit VulkanDiv(const OpKernelInfo& info) : VulkanElementwise(info, vulkan::VulkanElementwiseOp::Div) {}
++};
++
+ class VulkanProjectionFusedElementwise : public OpKernel {
+  public:
+   VulkanProjectionFusedElementwise(const OpKernelInfo& info, vulkan::VulkanElementwiseOp op) : OpKernel(info), op_(op) {}
+@@ -878,7 +915,7 @@ class VulkanProjectionAttentionMatMul final : public OpKernel {
+       resident_projection = ToMatMulInputBufferInfo(*resident_projection_entry);
+     }
+ 
+-    const bool materialize_output = !AllDirectOutputConsumersAreVulkan(Node());
++    const bool materialize_output = !AllDirectDataConsumersAreVulkan(Node());
+     vulkan::VulkanMatMulRuntime::OutputBufferInfo output_info{};
+     std::lock_guard<std::mutex> lock(runtime_mutex_);
+     if (!runtime_) {
+@@ -1034,6 +1071,14 @@ ONNX_OPERATOR_KERNEL_EX(
+     KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
+     VulkanMul);
+ 
++ONNX_OPERATOR_KERNEL_EX(
++    Div,
++    kOnnxDomain,
++    14,
++    kVulkanExecutionProvider,
++    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
++    VulkanDiv);
++
+ ONNX_OPERATOR_KERNEL_EX(
+     Reshape,
+     kOnnxDomain,
+@@ -1096,6 +1141,7 @@ std::shared_ptr<KernelRegistry> GetVulkanKernelRegistry() {
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kOnnxDomain, 13, MatMul)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kOnnxDomain, 14, Add)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kOnnxDomain, 14, Mul)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kOnnxDomain, 14, Div)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kOnnxDomain, 14, Reshape)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
+                                                             VulkanProjectionFusedAdd)>,

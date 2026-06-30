@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --all-extras --dev
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Test
+        run: uv run pytest -q
+
+      - name: Build package
+        run: uv build
+
+      - name: Wheel install smoke
+        run: |
+          uv venv .tmp/ci-wheel-smoke
+          uv pip install --python .tmp/ci-wheel-smoke/bin/python 'dist/parakeet_run-0.1.0-py3-none-any.whl[all]'
+          .tmp/ci-wheel-smoke/bin/parakeet-batch --help
+          .tmp/ci-wheel-smoke/bin/parakeet-server --help
+          .tmp/ci-wheel-smoke/bin/parakeet-live-benchmark --help
+          .tmp/ci-wheel-smoke/bin/parakeet-live-compare-presets --help

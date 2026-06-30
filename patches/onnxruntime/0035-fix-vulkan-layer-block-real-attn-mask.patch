@@ -1,0 +1,61 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index 499a907..72225af 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -787,6 +787,7 @@ Status ComputeHostEncoderAttentionBlockCore(const float* x,
+                                             int64_t num_heads,
+                                             int64_t head_size,
+                                             float score_scale,
++                                            const TensorShape& attn_mask_shape,
+                                             concurrency::ThreadPool* thread_pool) {
+   const int64_t rows = batch * sequence_length;
+   const int64_t pos_rows = batch * pos_length;
+@@ -850,7 +851,7 @@ Status ComputeHostEncoderAttentionBlockCore(const float* x,
+   std::vector<float> masked_probs(scores.size());
+   ORT_RETURN_IF_ERROR(ComputeHostAttentionMaskedSoftmax(
+       scores.data(), attn_mask, masked_probs.data(), TensorShape({batch, num_heads, sequence_length, sequence_length}),
+-      TensorShape({batch, 1, 1, sequence_length})));
++      attn_mask_shape));
+ 
+   std::vector<float> attn_value(static_cast<size_t>(batch * num_heads * sequence_length * head_size));
+   ORT_RETURN_IF_ERROR(ComputeHostProjectionAttentionMatMul(
+@@ -904,7 +905,7 @@ Status ComputeHostEncoderAttentionBlock(const float* x,
+       x, pos_enc, attn_mask, norm_self_att_weight, norm_self_att_bias, linear_q_weight, linear_k_weight,
+       linear_v_weight, linear_pos_weight, pos_bias_u, pos_bias_v, out_proj_weight, norm_conv_weight,
+       norm_conv_bias, y, nullptr, batch, sequence_length, pos_length, hidden_size, num_heads, head_size,
+-      score_scale, thread_pool);
++      score_scale, TensorShape({batch, 1, 1, sequence_length}), thread_pool);
+ }
+ 
+ inline float ComputeHostSigmoid(float value) {
+@@ -1121,7 +1122,8 @@ Status ComputeHostEncoderLayerBlock(const float* x,
+       ff1_residual.data(), pos_enc, attn_mask, norm_self_att_weight, norm_self_att_bias, linear_q_weight,
+       linear_k_weight, linear_v_weight, linear_pos_weight, pos_bias_u, pos_bias_v, out_proj_weight,
+       norm_conv_weight, norm_conv_bias, norm_conv.data(), attention_residual.data(), batch, sequence_length,
+-      pos_length, hidden_size, num_heads, head_size, score_scale, thread_pool));
++      pos_length, hidden_size, num_heads, head_size, score_scale,
++      TensorShape({batch, 1, sequence_length, sequence_length}), thread_pool));
+ 
+   std::vector<float> conv_residual(static_cast<size_t>(rows * hidden_size));
+   ORT_RETURN_IF_ERROR(ComputeHostConvModuleBlock(
+@@ -1997,7 +1999,7 @@ class VulkanEncoderLayerBlock final : public OpKernel {
+     ORT_RETURN_IF_NOT(pos_enc->Shape().NumDimensions() == 3,
+                       "VulkanEncoderLayerBlock requires PosEnc with shape [B, P, 1024]");
+     ORT_RETURN_IF_NOT(attn_mask->Shape().NumDimensions() == 3,
+-                      "VulkanEncoderLayerBlock requires AttnMask with shape [B, 1, T]");
++                      "VulkanEncoderLayerBlock requires AttnMask with shape [B, T, T]");
+     ORT_RETURN_IF_NOT(conv_mask->Shape().NumDimensions() == 2,
+                       "VulkanEncoderLayerBlock requires ConvMask with shape [B, T]");
+ 
+@@ -2012,9 +2014,9 @@ class VulkanEncoderLayerBlock final : public OpKernel {
+                       "VulkanEncoderLayerBlock requires matching batch dimensions for X and PosEnc");
+     ORT_RETURN_IF_NOT(sequence_length > 0 && pos_length >= sequence_length,
+                       "VulkanEncoderLayerBlock requires positive T and P >= T");
+-    ORT_RETURN_IF_NOT(attn_mask->Shape()[0] == batch && attn_mask->Shape()[1] == 1 &&
++    ORT_RETURN_IF_NOT(attn_mask->Shape()[0] == batch && attn_mask->Shape()[1] == sequence_length &&
+                           attn_mask->Shape()[2] == sequence_length,
+-                      "VulkanEncoderLayerBlock requires AttnMask shape [B, 1, T]");
++                      "VulkanEncoderLayerBlock requires AttnMask shape [B, T, T]");
+     ORT_RETURN_IF_NOT(conv_mask->Shape()[0] == batch && conv_mask->Shape()[1] == sequence_length,
+                       "VulkanEncoderLayerBlock requires ConvMask shape [B, T]");
+ 

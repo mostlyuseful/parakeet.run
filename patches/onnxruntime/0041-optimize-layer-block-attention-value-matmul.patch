@@ -1,0 +1,54 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+index 16b7e48..6d27f84 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -750,6 +750,32 @@ Status ComputeHostProjectionAttentionMatMul(const float* lhs,
+                          "VulkanProjectionAttentionMatMul only supports audited perms [0,2,3,1] and [0,2,1,3]");
+ }
+ 
++Status ComputeHostAttentionValueMatMulBHTD(const float* lhs,
++                                           const float* projection_bhtd,
++                                           float* y,
++                                           int64_t batch,
++                                           int64_t heads,
++                                           int64_t time,
++                                           int64_t head_dim) {
++  for (int64_t b = 0; b < batch; ++b) {
++    for (int64_t h = 0; h < heads; ++h) {
++      for (int64_t row = 0; row < time; ++row) {
++        for (int64_t col = 0; col < head_dim; ++col) {
++          float sum = 0.0f;
++          for (int64_t kk = 0; kk < time; ++kk) {
++            const auto lhs_index = ((((b * heads) + h) * time) + row) * time + kk;
++            const auto rhs_index = ((((b * heads) + h) * time) + kk) * head_dim + col;
++            sum += lhs[lhs_index] * projection_bhtd[rhs_index];
++          }
++          const auto y_index = ((((b * heads) + h) * time) + row) * head_dim + col;
++          y[y_index] = sum;
++        }
++      }
++    }
++  }
++  return Status::OK();
++}
++
+ Status ComputeHostLayerNorm(const float* x,
+                             const float* scale,
+                             const float* bias,
+@@ -1056,11 +1082,13 @@ Status ComputeHostEncoderAttentionBlockCore(const float* x,
+       score_bytes,
+       PhaseMicros(masked_softmax_start, PhaseClock::now()));
+ 
++  std::vector<float> v_transposed(v_mm.size());
+   std::vector<float> attn_value(static_cast<size_t>(hidden_elements));
+   const auto value_start = PhaseClock::now();
+-  ORT_RETURN_IF_ERROR(ComputeHostProjectionAttentionMatMul(
+-      masked_probs.data(), v_mm.data(), attn_value.data(), TensorShape({batch, num_heads, sequence_length, sequence_length}),
+-      qkv_shape, {0, 2, 1, 3}));
++  TransposeBTHDToBHTD(v_mm.data(), v_transposed.data(), batch, sequence_length, num_heads, head_size);
++  ORT_RETURN_IF_ERROR(
++      ComputeHostAttentionValueMatMulBHTD(masked_probs.data(), v_transposed.data(), attn_value.data(), batch,
++                                          num_heads, sequence_length, head_size));
+   AppendOptionalVulkanHostPhaseTiming(
+       phase_names != nullptr ? phase_names->value : nullptr,
+       hidden_elements,

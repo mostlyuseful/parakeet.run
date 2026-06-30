@@ -1,0 +1,379 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.h
+@@ -19,6 +19,11 @@
+ // constrained and testable.
+ class VulkanMatMulRuntime final {
+  public:
++  struct InputBufferInfo {
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VkDeviceSize size = 0;
++  };
++
+   struct OutputBufferInfo {
+     VkBuffer buffer = VK_NULL_HANDLE;
+     void* mapped = nullptr;
+@@ -35,11 +40,12 @@
+   ~VulkanMatMulRuntime();
+ 
+   Status Compute(const float* a,
+-                const float* b,
+-                float* y,
+-                const VulkanMatMulShape& shape,
+-                bool materialize_output,
+-                OutputBufferInfo& output_info) const;
++                 const float* b,
++                 float* y,
++                 const VulkanMatMulShape& shape,
++                 bool materialize_output,
++                 OutputBufferInfo& output_info,
++                 const InputBufferInfo* resident_a = nullptr) const;
+ 
+  private:
+   VulkanMatMulRuntime() = default;
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_runtime.cc
+@@ -571,11 +571,12 @@
+ }
+ 
+ Status VulkanMatMulRuntime::Compute(const float* a,
+-                                  const float* b,
+-                                  float* y,
+-                                  const VulkanMatMulShape& shape,
+-                                  bool materialize_output,
+-                                  OutputBufferInfo& output_info) const {
++                                     const float* b,
++                                     float* y,
++                                     const VulkanMatMulShape& shape,
++                                     bool materialize_output,
++                                     OutputBufferInfo& output_info,
++                                     const InputBufferInfo* resident_a) const {
+   if (a == nullptr || b == nullptr || y == nullptr) {
+     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Vulkan MatMul received null tensor data");
+   }
+@@ -586,14 +587,20 @@
+ 
+   output_info = {VK_NULL_HANDLE, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, false};
+ 
++  const bool use_resident_a = resident_a != nullptr && resident_a->buffer != VK_NULL_HANDLE && resident_a->size >= a_size;
++
+   const auto total_start = PhaseClock::now();
+-  ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_));
++  if (!use_resident_a) {
++    ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_));
++  }
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_));
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_));
+   const auto buffer_done = PhaseClock::now();
+ 
+   const auto lhs_upload_start = PhaseClock::now();
+-  ORT_RETURN_IF_ERROR(CopyToBuffer(a, a_size, a_buffer_.mapped));
++  if (!use_resident_a) {
++    ORT_RETURN_IF_ERROR(CopyToBuffer(a, a_size, a_buffer_.mapped));
++  }
+   const auto lhs_upload_done = PhaseClock::now();
+   bool rhs_upload_skipped = true;
+   VkDeviceSize rhs_upload_bytes = 0;
+@@ -620,7 +627,7 @@
+   PhaseTimePoint download_done{};
+   Status status = [&]() -> Status {
+     std::array<VkDescriptorBufferInfo, 3> buffer_infos{{
+-        {a_buffer_.buffer, 0, a_size},
++        {use_resident_a ? resident_a->buffer : a_buffer_.buffer, 0, a_size},
+         {b_buffer_.buffer, 0, b_size},
+         {y_buffer_.buffer, 0, y_size},
+     }};
+@@ -652,13 +659,14 @@
+     VkBufferMemoryBarrier barrier{};
+     barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+-    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++    barrier.dstAccessMask = materialize_output ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
+     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+     barrier.buffer = y_buffer_.buffer;
+     barrier.offset = 0;
+     barrier.size = y_size;
+-    vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++    vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                         materialize_output ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          0, 0, nullptr, 1, &barrier, 0, nullptr);
+ 
+     ORT_RETURN_IF_VK_ERROR(vkEndCommandBuffer(command_buffer_), "Vulkan MatMul failed to end command buffer");
+@@ -687,7 +695,7 @@
+     output_info = {y_buffer_.buffer, y_buffer_.mapped, y_size, device_, fence_, !materialize_output};
+     AppendVulkanPhaseTiming("MatMul",
+                             shape.batches * shape.m * shape.n,
+-                            a_size + rhs_upload_bytes,
++                            (use_resident_a ? 0 : a_size) + rhs_upload_bytes,
+                             y_size,
+                             a_size,
+                             b_size,
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.h
+@@ -26,6 +26,20 @@
+ 
+ class VulkanElementwiseRuntime final {
+  public:
++  struct InputBufferInfo {
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VkDeviceSize size = 0;
++  };
++
++  struct OutputBufferInfo {
++    VkBuffer buffer = VK_NULL_HANDLE;
++    void* mapped = nullptr;
++    VkDeviceSize size = 0;
++    VkDevice device = VK_NULL_HANDLE;
++    VkFence fence = VK_NULL_HANDLE;
++    bool wait_pending = false;
++  };
++
+   static Status Create(std::unique_ptr<VulkanElementwiseRuntime>& runtime);
+ 
+   VulkanElementwiseRuntime(const VulkanElementwiseRuntime&) = delete;
+@@ -36,7 +50,11 @@
+                  const float* b,
+                  float* y,
+                  const VulkanElementwiseShape& shape,
+-                 VulkanElementwiseOp op) const;
++                 VulkanElementwiseOp op,
++                 bool materialize_output,
++                 OutputBufferInfo& output_info,
++                 const InputBufferInfo* resident_a = nullptr,
++                 const InputBufferInfo* resident_b = nullptr) const;
+ 
+  private:
+   VulkanElementwiseRuntime() = default;
+--- a/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_elementwise_runtime.cc
+@@ -559,7 +559,11 @@
+                                          const float* b,
+                                          float* y,
+                                          const VulkanElementwiseShape& shape,
+-                                         VulkanElementwiseOp op) const {
++                                         VulkanElementwiseOp op,
++                                         bool materialize_output,
++                                         OutputBufferInfo& output_info,
++                                         const InputBufferInfo* resident_a,
++                                         const InputBufferInfo* resident_b) const {
+   if (a == nullptr || b == nullptr || y == nullptr) {
+     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Vulkan elementwise received null tensor data");
+   }
+@@ -570,15 +574,27 @@
+   const VkDeviceSize a_size = static_cast<VkDeviceSize>(shape.a_size) * sizeof(float);
+   const VkDeviceSize b_size = static_cast<VkDeviceSize>(shape.b_size) * sizeof(float);
+   const VkDeviceSize y_size = static_cast<VkDeviceSize>(shape.element_count) * sizeof(float);
++  const bool use_resident_a = resident_a != nullptr && resident_a->buffer != VK_NULL_HANDLE && resident_a->size >= a_size;
++  const bool use_resident_b = resident_b != nullptr && resident_b->buffer != VK_NULL_HANDLE && resident_b->size >= b_size;
++
++  output_info = {VK_NULL_HANDLE, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, false};
+ 
+   const auto total_start = PhaseClock::now();
+-  ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_));
+-  ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_));
++  if (!use_resident_a) {
++    ORT_RETURN_IF_ERROR(EnsureHostBuffer(a_size, a_buffer_));
++  }
++  if (!use_resident_b) {
++    ORT_RETURN_IF_ERROR(EnsureHostBuffer(b_size, b_buffer_));
++  }
+   ORT_RETURN_IF_ERROR(EnsureHostBuffer(y_size, y_buffer_));
+   const auto buffer_done = PhaseClock::now();
+ 
+-  ORT_RETURN_IF_ERROR(CopyToBuffer(a, a_size, a_buffer_.mapped));
+-  ORT_RETURN_IF_ERROR(CopyToBuffer(b, b_size, b_buffer_.mapped));
++  if (!use_resident_a) {
++    ORT_RETURN_IF_ERROR(CopyToBuffer(a, a_size, a_buffer_.mapped));
++  }
++  if (!use_resident_b) {
++    ORT_RETURN_IF_ERROR(CopyToBuffer(b, b_size, b_buffer_.mapped));
++  }
+   const auto upload_done = PhaseClock::now();
+ 
+   ORT_RETURN_IF_ERROR(EnsureDescriptorSet());
+@@ -591,8 +607,8 @@
+   PhaseTimePoint download_done{};
+   Status status = [&]() -> Status {
+     std::array<VkDescriptorBufferInfo, 3> buffer_infos{{
+-        {a_buffer_.buffer, 0, a_size},
+-        {b_buffer_.buffer, 0, b_size},
++        {use_resident_a ? resident_a->buffer : a_buffer_.buffer, 0, a_size},
++        {use_resident_b ? resident_b->buffer : b_buffer_.buffer, 0, b_size},
+         {y_buffer_.buffer, 0, y_size},
+     }};
+     std::array<VkWriteDescriptorSet, 3> writes{};
+@@ -624,13 +640,14 @@
+     VkBufferMemoryBarrier barrier{};
+     barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+-    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++    barrier.dstAccessMask = materialize_output ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
+     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+     barrier.buffer = y_buffer_.buffer;
+     barrier.offset = 0;
+     barrier.size = y_size;
+-    vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++    vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                         materialize_output ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          0, 0, nullptr, 1, &barrier, 0, nullptr);
+ 
+     ORT_RETURN_IF_VK_ERROR(vkEndCommandBuffer(command_buffer_), "Vulkan elementwise failed to end command buffer");
+@@ -642,19 +659,24 @@
+     submit_info.pCommandBuffers = &command_buffer_;
+     ORT_RETURN_IF_VK_ERROR(vkQueueSubmit(queue_, 1, &submit_info, fence_),
+                            "Vulkan elementwise failed to submit command buffer");
+-    ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence_, VK_TRUE, std::numeric_limits<uint64_t>::max()),
+-                           "Vulkan elementwise failed while waiting for compute completion");
++    if (materialize_output) {
++      ORT_RETURN_IF_VK_ERROR(vkWaitForFences(device_, 1, &fence_, VK_TRUE, std::numeric_limits<uint64_t>::max()),
++                             "Vulkan elementwise failed while waiting for compute completion");
++    }
+     submit_wait_done = PhaseClock::now();
+ 
+-    ORT_RETURN_IF_ERROR(CopyFromBuffer(y_buffer_.mapped, y_size, y));
++    if (materialize_output) {
++      ORT_RETURN_IF_ERROR(CopyFromBuffer(y_buffer_.mapped, y_size, y));
++    }
+     download_done = PhaseClock::now();
+     return Status::OK();
+   }();
+ 
+   if (status.IsOK()) {
++    output_info = {y_buffer_.buffer, y_buffer_.mapped, y_size, device_, fence_, !materialize_output};
+     AppendVulkanPhaseTiming(op == VulkanElementwiseOp::Add ? "Add" : "Mul",
+                             shape.element_count,
+-                            a_size + b_size,
++                            (use_resident_a ? 0 : a_size) + (use_resident_b ? 0 : b_size),
+                             y_size,
+                             PhaseMicros(total_start, buffer_done),
+                             PhaseMicros(buffer_done, upload_done),
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -182,6 +182,14 @@
+   return it->second;
+ }
+ 
++vulkan::VulkanMatMulRuntime::InputBufferInfo ToMatMulInputBufferInfo(const VulkanMatMulResidencyEntry& entry) {
++  return vulkan::VulkanMatMulRuntime::InputBufferInfo{entry.device_buffer, entry.size};
++}
++
++vulkan::VulkanElementwiseRuntime::InputBufferInfo ToElementwiseInputBufferInfo(const VulkanMatMulResidencyEntry& entry) {
++  return vulkan::VulkanElementwiseRuntime::InputBufferInfo{entry.device_buffer, entry.size};
++}
++
+ Status ResolveInputDataOrMaterializedBuffer(const std::string& tensor_name,
+                                             const float* fallback,
+                                             int64_t required_elements,
+@@ -271,6 +279,15 @@
+                                         static_cast<uint32_t>(b_size)};
+ }
+ 
++bool HasDirectOutputConsumerOnVulkan(const Node& node) {
++  for (auto it = node.OutputNodesBegin(); it != node.OutputNodesEnd(); ++it) {
++    if (it->GetExecutionProviderType() == kVulkanExecutionProvider) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ bool AllDirectOutputConsumersAreVulkan(const Node& node) {
+   bool has_consumer = false;
+   for (auto it = node.OutputNodesBegin(); it != node.OutputNodesEnd(); ++it) {
+@@ -377,6 +394,16 @@
+       return Status::OK();
+     }
+ 
++    const auto& input_defs = Node().InputDefs();
++    const std::string* a_name = TensorArgName(input_defs, 0);
++    const std::string empty_name;
++    auto resident_a_entry = LookupVulkanMatMulResidency(
++        a_name != nullptr ? *a_name : empty_name, a->Shape().Size());
++    std::optional<vulkan::VulkanMatMulRuntime::InputBufferInfo> resident_a;
++    if (resident_a_entry.has_value()) {
++      resident_a = ToMatMulInputBufferInfo(*resident_a_entry);
++    }
++
+     std::lock_guard<std::mutex> lock(runtime_mutex_);
+     if (!runtime_) {
+       ORT_RETURN_IF_ERROR(vulkan::VulkanMatMulRuntime::Create(runtime_));
+@@ -384,14 +411,15 @@
+     const bool materialize_output = !AllDirectOutputConsumersAreVulkan(Node());
+     vulkan::VulkanMatMulRuntime::OutputBufferInfo output_info{};
+     float* y_data = y->MutableData<float>();
+-    ORT_RETURN_IF_ERROR(runtime_->Compute(
+-        a->Data<float>(), b->Data<float>(), y_data, *shape, materialize_output, output_info));
++    ORT_RETURN_IF_ERROR(runtime_->Compute(a->Data<float>(), b->Data<float>(), y_data, *shape,
++                                          materialize_output, output_info,
++                                          resident_a.has_value() ? &*resident_a : nullptr));
+     const auto& output_defs = Node().OutputDefs();
+     const std::string* output_name = TensorArgName(output_defs, 0);
+-    if (materialize_output) {
+-      ClearVulkanMatMulResidency(output_name != nullptr ? *output_name : std::string{});
+-    } else {
++    if (HasDirectOutputConsumerOnVulkan(Node())) {
+       UpdateVulkanMatMulResidency(output_name != nullptr ? *output_name : std::string{}, output_info);
++    } else {
++      ClearVulkanMatMulResidency(output_name != nullptr ? *output_name : std::string{});
+     }
+     AppendVulkanResidencyTrace("MatMul", a->Data<float>(), b->Data<float>(), y_data,
+                                a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), false, materialize_output);
+@@ -427,15 +455,55 @@
+     const std::string* a_name = TensorArgName(input_defs, 0);
+     const std::string* b_name = TensorArgName(input_defs, 1);
+     const std::string empty_name;
++    const auto& output_defs = Node().OutputDefs();
++    const std::string* output_name = TensorArgName(output_defs, 0);
++    const std::string output_tensor_name = output_name != nullptr ? *output_name : empty_name;
++    const bool materialize_output = !AllDirectOutputConsumersAreVulkan(Node());
++    auto resident_a_entry = LookupVulkanMatMulResidency(
++        a_name != nullptr ? *a_name : empty_name, a->Shape().Size());
++    auto resident_b_entry = LookupVulkanMatMulResidency(
++        b_name != nullptr ? *b_name : empty_name, b->Shape().Size());
++    const bool use_device_elementwise = op_ == vulkan::VulkanElementwiseOp::Mul && !materialize_output &&
++                                        (resident_a_entry.has_value() || resident_b_entry.has_value());
++
++    float* y_data = y->MutableData<float>();
++    if (use_device_elementwise) {
++      std::optional<vulkan::VulkanElementwiseRuntime::InputBufferInfo> resident_a;
++      std::optional<vulkan::VulkanElementwiseRuntime::InputBufferInfo> resident_b;
++      if (resident_a_entry.has_value()) {
++        resident_a = ToElementwiseInputBufferInfo(*resident_a_entry);
++      }
++      if (resident_b_entry.has_value()) {
++        resident_b = ToElementwiseInputBufferInfo(*resident_b_entry);
++      }
++
++      std::lock_guard<std::mutex> lock(runtime_mutex_);
++      if (!runtime_) {
++        ORT_RETURN_IF_ERROR(vulkan::VulkanElementwiseRuntime::Create(runtime_));
++      }
++      vulkan::VulkanElementwiseRuntime::OutputBufferInfo output_info{};
++      ORT_RETURN_IF_ERROR(runtime_->Compute(a->Data<float>(), b->Data<float>(), y_data, *shape, op_,
++                                            materialize_output, output_info,
++                                            resident_a.has_value() ? &*resident_a : nullptr,
++                                            resident_b.has_value() ? &*resident_b : nullptr));
++      UpdateVulkanMatMulResidencyEntry(
++          output_tensor_name,
++          VulkanMatMulResidencyEntry{output_info.buffer, output_info.mapped, output_info.size,
++                                     output_info.device, output_info.fence, output_info.wait_pending});
++      AppendVulkanResidencyTrace(op_ == vulkan::VulkanElementwiseOp::Add ? "Add" : "Mul",
++                                 a->Data<float>(), b->Data<float>(), y_data,
++                                 a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), false, false);
++      return Status::OK();
++    }
++
+     const float* a_data = nullptr;
+     const float* b_data = nullptr;
+     ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
+         a_name != nullptr ? *a_name : empty_name, a->Data<float>(), a->Shape().Size(), a_data));
+     ORT_RETURN_IF_ERROR(ResolveInputDataOrMaterializedBuffer(
+         b_name != nullptr ? *b_name : empty_name, b->Data<float>(), b->Shape().Size(), b_data));
+-
+-    float* y_data = y->MutableData<float>();
+     ORT_RETURN_IF_ERROR(ComputeHostElementwise(a_data, b_data, y_data, *shape, op_));
++    ClearVulkanMatMulResidency(output_tensor_name);
+     AppendVulkanResidencyTrace(op_ == vulkan::VulkanElementwiseOp::Add ? "Add" : "Mul",
+                                a_data, b_data, y_data,
+                                a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), true, false);

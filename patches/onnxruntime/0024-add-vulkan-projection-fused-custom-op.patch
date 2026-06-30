@@ -1,0 +1,202 @@
+--- a/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
++++ b/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
+@@ -2235,6 +2235,11 @@
+ Executes the same operation as FusedMatMul, but also has an activation function fused to its output.
+ )DOC";
+ 
++constexpr const char* VulkanProjectionFusedElementwise_doc = R"DOC(
++Experimental Vulkan-only projection MatMul plus one elementwise side input. This op is intentionally narrow and exists
++only as a scaffold for the Parakeet audited projection fusion path.
++)DOC";
++
+ ONNX_MS_OPERATOR_SET_SCHEMA(TransposeMatMul, 1,
+                             OpSchema()
+                                 .Input(0, "A", "N-dimensional matrix A", "T")
+@@ -2287,6 +2292,30 @@
+                                 .SetDoc(FusedMatMul_doc)
+                                 .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) { FusedMatMulShapeInference(ctx); }));
+ 
++ONNX_MS_OPERATOR_SET_SCHEMA(VulkanProjectionFusedAdd, 1,
++                            OpSchema()
++                                .Input(0, "A", "N-dimensional fp32 projection input", "T")
++                                .Input(1, "B", "2-D fp32 projection weight", "T")
++                                .Input(2, "C", "fp32 add side input, broadcastable to A @ B", "T")
++                                .Output(0, "Y", "Fused projection add output", "T")
++                                .TypeConstraint("T", {"tensor(float)"}, "Constrain inputs and output to fp32 tensors.")
++                                .SetDoc(VulkanProjectionFusedElementwise_doc)
++                                .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
++                                  FusedMatMulShapeInference(ctx);
++                                }));
++
++ONNX_MS_OPERATOR_SET_SCHEMA(VulkanProjectionFusedMul, 1,
++                            OpSchema()
++                                .Input(0, "A", "N-dimensional fp32 projection input", "T")
++                                .Input(1, "B", "2-D fp32 projection weight", "T")
++                                .Input(2, "C", "fp32 mul side input, broadcastable to A @ B", "T")
++                                .Output(0, "Y", "Fused projection mul output", "T")
++                                .TypeConstraint("T", {"tensor(float)"}, "Constrain inputs and output to fp32 tensors.")
++                                .SetDoc(VulkanProjectionFusedElementwise_doc)
++                                .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
++                                  FusedMatMulShapeInference(ctx);
++                                }));
++
+ ONNX_MS_OPERATOR_SET_SCHEMA(FusedMatMulActivation, 1,
+                             OpSchema()
+                                 .Input(0, "A", "N-dimensional matrix A", "T")
+--- a/onnxruntime/core/graph/contrib_ops/ms_opset.h
++++ b/onnxruntime/core/graph/contrib_ops/ms_opset.h
+@@ -68,6 +68,8 @@
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, FusedGemm);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, FusedMatMul);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, FusedMatMulActivation);
++class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedAdd);
++class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedMul);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu);
+ class ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu);
+@@ -181,6 +183,8 @@
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, FusedGemm)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, FusedMatMul)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, FusedMatMulActivation)>());
++    fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedAdd)>());
++    fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, VulkanProjectionFusedMul)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, GatherND)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, Gelu)>());
+     fn(GetOpSchema<ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Microsoft, 1, QuickGelu)>());
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -78,6 +78,14 @@
+   return IsFloatTensorInput(node, 0) && IsInt64TensorInput(node, 1) && HasSupportedProjectionProducer(graph, node, 0);
+ }
+ 
++bool IsSupportedProjectionFusedElementwiseNode(const Node& node) {
++  if ((node.OpType() != "VulkanProjectionFusedAdd" && node.OpType() != "VulkanProjectionFusedMul") ||
++      node.Domain() != kMSDomain) {
++    return false;
++  }
++  return IsFloatTensorInput(node, 0) && IsFloatTensorInput(node, 1) && IsFloatTensorInput(node, 2);
++}
++
+ void ProbeVulkanRuntime() {
+   void* vulkan_library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+   ORT_ENFORCE(vulkan_library != nullptr, "VulkanExecutionProvider failed to load libvulkan.so.1: ", dlerror());
+@@ -203,6 +211,8 @@
+       supported = IsSupportedAdjacentElementwiseNode(graph, node);
+     } else if (UseVulkanAdjacentGlue() && node.OpType() == "Reshape") {
+       supported = IsSupportedAdjacentReshapeNode(graph, node);
++    } else if (IsSupportedProjectionFusedElementwiseNode(node)) {
++      supported = true;
+     }
+ 
+     if (!supported) {
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -359,6 +359,16 @@
+   return Status::OK();
+ }
+ 
++const char* FusedElementwiseOpName(vulkan::VulkanElementwiseOp op) {
++  if (op == vulkan::VulkanElementwiseOp::Add) {
++    return "VulkanProjectionFusedAdd";
++  }
++  if (op == vulkan::VulkanElementwiseOp::Mul) {
++    return "VulkanProjectionFusedMul";
++  }
++  return "VulkanProjectionFusedUnknown";
++}
++
+ std::vector<int64_t> ReadReshapeShape(const Tensor& shape_tensor, const TensorShape& input_shape, bool allow_zero) {
+   ORT_ENFORCE(shape_tensor.Shape().NumDimensions() == 1, "Vulkan Reshape shape input must be a vector");
+   const auto* data = shape_tensor.Data<int64_t>();
+@@ -570,6 +580,57 @@
+   explicit VulkanMul(const OpKernelInfo& info) : VulkanElementwise(info, vulkan::VulkanElementwiseOp::Mul) {}
+ };
+ 
++class VulkanProjectionFusedElementwise : public OpKernel {
++ public:
++  VulkanProjectionFusedElementwise(const OpKernelInfo& info, vulkan::VulkanElementwiseOp op) : OpKernel(info), op_(op) {}
++
++  Status Compute(OpKernelContext* ctx) const override {
++    const auto* a = ctx->Input<Tensor>(0);
++    const auto* b = ctx->Input<Tensor>(1);
++    const auto* side = ctx->Input<Tensor>(2);
++    ORT_RETURN_IF_NOT(a != nullptr && b != nullptr && side != nullptr,
++                      FusedElementwiseOpName(op_), " requires A, B, and side input tensors");
++
++    auto matmul_shape = vulkan::TryCreateSupportedMatMulShape(a->Shape(), b->Shape());
++    ORT_RETURN_IF_NOT(matmul_shape.has_value(),
++                      FusedElementwiseOpName(op_),
++                      " only supports concrete fp32 projection A[M,K] x B[K,N] or A[B,M,K] x B[K,N] shapes");
++
++    Tensor* y = ctx->Output(0, TensorShape(matmul_shape->output_dims));
++    if (y->Shape().Size() == 0) {
++      return Status::OK();
++    }
++
++    auto elementwise_shape = TryCreateElementwiseShape(y->Shape(), side->Shape(), y->Shape());
++    ORT_RETURN_IF_NOT(elementwise_shape.has_value(),
++                      FusedElementwiseOpName(op_),
++                      " side input must be equal-size, scalar, or trailing rank-1 broadcast");
++
++    float* y_data = y->MutableData<float>();
++    ORT_RETURN_IF_ERROR(ComputeHostMatMul(a->Data<float>(), b->Data<float>(), y_data, *matmul_shape,
++                                          ctx->GetOperatorThreadPool()));
++    ORT_RETURN_IF_ERROR(ComputeHostElementwise(y_data, side->Data<float>(), y_data, *elementwise_shape, op_));
++    AppendVulkanResidencyTrace(FusedElementwiseOpName(op_), a->Data<float>(), side->Data<float>(), y_data,
++                               a->Shape().Size(), side->Shape().Size(), y->Shape().Size(), true, false);
++    return Status::OK();
++  }
++
++ private:
++  vulkan::VulkanElementwiseOp op_;
++};
++
++class VulkanProjectionFusedAdd final : public VulkanProjectionFusedElementwise {
++ public:
++  explicit VulkanProjectionFusedAdd(const OpKernelInfo& info)
++      : VulkanProjectionFusedElementwise(info, vulkan::VulkanElementwiseOp::Add) {}
++};
++
++class VulkanProjectionFusedMul final : public VulkanProjectionFusedElementwise {
++ public:
++  explicit VulkanProjectionFusedMul(const OpKernelInfo& info)
++      : VulkanProjectionFusedElementwise(info, vulkan::VulkanElementwiseOp::Mul) {}
++};
++
+ class VulkanReshape final : public OpKernel {
+  public:
+   explicit VulkanReshape(const OpKernelInfo& info) : OpKernel(info),
+@@ -653,6 +714,22 @@
+         .TypeConstraint("shape", DataTypeImpl::GetTensorType<int64_t>()),
+     VulkanReshape);
+ 
++ONNX_OPERATOR_KERNEL_EX(
++    VulkanProjectionFusedAdd,
++    kMSDomain,
++    1,
++    kVulkanExecutionProvider,
++    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
++    VulkanProjectionFusedAdd);
++
++ONNX_OPERATOR_KERNEL_EX(
++    VulkanProjectionFusedMul,
++    kMSDomain,
++    1,
++    kVulkanExecutionProvider,
++    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
++    VulkanProjectionFusedMul);
++
+ namespace vulkan {
+ 
+ std::shared_ptr<KernelRegistry> GetVulkanKernelRegistry() {
+@@ -664,6 +741,10 @@
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kOnnxDomain, 14, Add)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kOnnxDomain, 14, Mul)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kOnnxDomain, 14, Reshape)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
++                                                            VulkanProjectionFusedAdd)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kMSDomain, 1,
++                                                            VulkanProjectionFusedMul)>,
+   };
+ 
+   for (auto& function_table_entry : function_table) {

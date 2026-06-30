@@ -1,0 +1,150 @@
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -185,6 +185,58 @@
+   return inserted_it->second;
+ }
+ 
++struct FfnMatMulTransposedWeightCacheKey {
++  const float* weight = nullptr;
++  int64_t k = 0;
++  int64_t n = 0;
++
++  bool operator==(const FfnMatMulTransposedWeightCacheKey& other) const {
++    return weight == other.weight && k == other.k && n == other.n;
++  }
++};
++
++struct FfnMatMulTransposedWeightCacheKeyHash {
++  size_t operator()(const FfnMatMulTransposedWeightCacheKey& key) const {
++    size_t seed = std::hash<const float*>{}(key.weight);
++    seed ^= std::hash<int64_t>{}(key.k) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
++    seed ^= std::hash<int64_t>{}(key.n) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
++    return seed;
++  }
++};
++
++std::mutex& FfnMatMulTransposedWeightCacheMutex() {
++  static std::mutex mutex;
++  return mutex;
++}
++
++std::unordered_map<FfnMatMulTransposedWeightCacheKey, std::vector<float>,
++                   FfnMatMulTransposedWeightCacheKeyHash>&
++FfnMatMulTransposedWeightCache() {
++  static std::unordered_map<FfnMatMulTransposedWeightCacheKey, std::vector<float>,
++                            FfnMatMulTransposedWeightCacheKeyHash>
++      cache;
++  return cache;
++}
++
++const std::vector<float>& GetFfnMatMulTransposedWeight(const float* weight, int64_t k, int64_t n) {
++  const FfnMatMulTransposedWeightCacheKey key{weight, k, n};
++  std::lock_guard<std::mutex> lock(FfnMatMulTransposedWeightCacheMutex());
++  auto& cache = FfnMatMulTransposedWeightCache();
++  auto it = cache.find(key);
++  if (it != cache.end()) {
++    return it->second;
++  }
++
++  std::vector<float> transposed(static_cast<size_t>(k * n));
++  for (int64_t row = 0; row < k; ++row) {
++    for (int64_t col = 0; col < n; ++col) {
++      transposed[static_cast<size_t>(row + col * k)] = weight[static_cast<size_t>(row * n + col)];
++    }
++  }
++  auto [inserted_it, _] = cache.emplace(key, std::move(transposed));
++  return inserted_it->second;
++}
++
+ bool UpdateVulkanMatMulResidencyEntry(const std::string& tensor_name, const VulkanMatMulResidencyEntry& entry) {
+   if (tensor_name.empty() || entry.device_buffer == VK_NULL_HANDLE || entry.mapped_buffer == nullptr ||
+       entry.metadata.byte_count == 0) {
+@@ -525,6 +577,32 @@
+                         y + static_cast<size_t>(batch) * shape.m * shape.n,
+                         thread_pool,
+                         nullptr);
++  }
++  return Status::OK();
++}
++
++Status ComputeHostMatMulTransposedB(const float* a,
++                                   const float* b,
++                                   float* y,
++                                   const vulkan::VulkanMatMulShape& shape,
++                                   concurrency::ThreadPool* thread_pool) {
++  const auto& b_transposed = GetFfnMatMulTransposedWeight(b, static_cast<int64_t>(shape.k), static_cast<int64_t>(shape.n));
++  for (uint32_t batch = 0; batch < shape.batches; ++batch) {
++    math::GemmEx<float, concurrency::ThreadPool>(
++        CblasNoTrans, CblasTrans,
++        static_cast<ptrdiff_t>(shape.m),
++        static_cast<ptrdiff_t>(shape.n),
++        static_cast<ptrdiff_t>(shape.k),
++        1.0f,
++        a + static_cast<size_t>(batch) * shape.m * shape.k,
++        static_cast<int>(shape.k),
++        b_transposed.data(),
++        static_cast<int>(shape.k),
++        0.0f,
++        y + static_cast<size_t>(batch) * shape.m * shape.n,
++        static_cast<int>(shape.n),
++        thread_pool,
++        nullptr);
+   }
+   return Status::OK();
+ }
+@@ -1249,6 +1327,8 @@
+   const int64_t hidden_bytes = hidden_elements * static_cast<int64_t>(sizeof(float));
+   const int64_t ffn_elements = rows * ffn_hidden_size;
+   const int64_t ffn_bytes = ffn_elements * static_cast<int64_t>(sizeof(float));
++  const int64_t linear1_weight_elements = ffn_hidden_size * hidden_size;
++  const int64_t linear2_weight_elements = linear1_weight_elements;
+ 
+   std::vector<float> normed(static_cast<size_t>(hidden_elements));
+   const auto norm_start = PhaseClock::now();
+@@ -1274,19 +1354,26 @@
+   };
+ 
+   std::vector<float> linear1_output(static_cast<size_t>(ffn_elements));
+-  ORT_RETURN_IF_ERROR(ComputeHostMatMul(
++  const auto linear1_mm_start = PhaseClock::now();
++  ORT_RETURN_IF_ERROR(ComputeHostMatMulTransposedB(
+       normed.data(), linear1_weight, linear1_output.data(), linear1_shape, thread_pool));
++  AppendOptionalVulkanHostPhaseTiming(
++      "VulkanEncoderLayerBlock/Ffn1MatMul",
++      ffn_elements,
++      hidden_bytes + linear1_weight_elements * static_cast<int64_t>(sizeof(float)),
++      ffn_bytes,
++      PhaseMicros(linear1_mm_start, PhaseClock::now()));
+ 
+   std::vector<float> silu_output(linear1_output.size());
+   const auto silu_start = PhaseClock::now();
++  MlasComputeLogistic(linear1_output.data(), silu_output.data(), linear1_output.size());
+   concurrency::ThreadPool::TryParallelFor(
+       thread_pool,
+       static_cast<std::ptrdiff_t>(linear1_output.size()),
+       {static_cast<double>(sizeof(float)), static_cast<double>(sizeof(float)), 8.0},
+       [&](std::ptrdiff_t first, std::ptrdiff_t last) {
+         for (std::ptrdiff_t i = first; i < last; ++i) {
+-          silu_output[static_cast<size_t>(i)] =
+-              linear1_output[static_cast<size_t>(i)] * ComputeHostSigmoid(linear1_output[static_cast<size_t>(i)]);
++          silu_output[static_cast<size_t>(i)] *= linear1_output[static_cast<size_t>(i)];
+         }
+       });
+   AppendOptionalVulkanHostPhaseTiming(
+@@ -1294,8 +1381,15 @@
+       PhaseMicros(silu_start, PhaseClock::now()));
+ 
+   std::vector<float> linear2_output(static_cast<size_t>(hidden_elements));
+-  ORT_RETURN_IF_ERROR(ComputeHostMatMul(
++  const auto linear2_mm_start = PhaseClock::now();
++  ORT_RETURN_IF_ERROR(ComputeHostMatMulTransposedB(
+       silu_output.data(), linear2_weight, linear2_output.data(), linear2_shape, thread_pool));
++  AppendOptionalVulkanHostPhaseTiming(
++      "VulkanEncoderLayerBlock/Ffn2MatMul",
++      hidden_elements,
++      ffn_bytes + linear2_weight_elements * static_cast<int64_t>(sizeof(float)),
++      hidden_bytes,
++      PhaseMicros(linear2_mm_start, PhaseClock::now()));
+ 
+   const auto residual_start = PhaseClock::now();
+   concurrency::ThreadPool::TryParallelFor(

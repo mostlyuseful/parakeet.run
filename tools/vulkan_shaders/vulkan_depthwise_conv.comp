@@ -1,0 +1,58 @@
+#version 450
+
+// Depthwise 1D convolution along time dimension.
+// Input:  x [T][C] (T=frames, C=channels, row-major)
+// Weight: w [C][K] (C=channels, K=kernel_size=9)
+// Bias:   b [C]
+// Output: y [T][C]
+// Padding: (K-1)/2 = 4 on each side of T
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint T;
+  uint C;
+  uint K;
+  uint pad;
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuffer {
+  float x[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer WBuffer {
+  float w[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer BBuffer {
+  float b[];
+};
+
+layout(set = 0, binding = 3, std430) buffer YBuffer {
+  float y[];
+};
+
+void main() {
+  uint c = gl_WorkGroupID.x;  // which channel
+  uint tid = gl_LocalInvocationID.x;
+
+  if (c >= params.C) return;
+
+  uint T = params.T;
+  uint K = params.K;
+  uint pad = params.pad;
+
+  // Each thread handles some time steps for this channel
+  for (uint t = tid; t < T; t += 256) {
+    float sum = b[c];
+    for (uint k = 0u; k < K; k++) {
+      int src_t = int(t) + int(k) - int(pad);
+      float xv = 0.0;
+      if (src_t >= 0 && uint(src_t) < T) {
+        xv = x[uint(src_t) * params.C + c];
+      }
+      sum += xv * w[c * K + k];
+    }
+    y[t * params.C + c] = sum;
+  }
+}

@@ -1,0 +1,70 @@
+#version 450
+
+// Batched C[B, M, N] = A[B, M, K] @ B[B, N, K]^T, row-major fp32.
+// RHS is interpreted as [batch, N, K] without a pre-transpose buffer.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint N;
+  uint K;
+  uint batches;
+} params;
+
+layout(set = 0, binding = 0, std430) readonly buffer ABuffer {
+  float a[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer BBuffer {
+  float b[];
+};
+
+layout(set = 0, binding = 2, std430) buffer CBuffer {
+  float c[];
+};
+
+shared float tileA[16][16];
+shared float tileB[16][16];
+
+void main() {
+  uint col = gl_GlobalInvocationID.x;
+  uint row = gl_GlobalInvocationID.y;
+  uint batch = gl_GlobalInvocationID.z;
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+
+  if (batch >= params.batches) {
+    return;
+  }
+
+  bool row_in_bounds = row < params.M;
+  bool col_in_bounds = col < params.N;
+  bool in_bounds = row_in_bounds && col_in_bounds;
+
+  uint a_batch_offset = batch * params.M * params.K;
+  uint b_batch_offset = batch * params.N * params.K;
+  uint c_batch_offset = batch * params.M * params.N;
+
+  float acc = 0.0;
+  uint numTiles = (params.K + 15u) / 16u;
+  for (uint t = 0u; t < numTiles; ++t) {
+    uint kA = t * 16u + lx;
+    uint kB = t * 16u + ly;
+
+    tileA[ly][lx] = (row_in_bounds && kA < params.K) ? a[a_batch_offset + row * params.K + kA] : 0.0;
+    tileB[ly][lx] = (col_in_bounds && kB < params.K) ? b[b_batch_offset + col * params.K + kB] : 0.0;
+
+    barrier();
+
+    for (uint k = 0u; k < 16u; ++k) {
+      acc += tileA[ly][k] * tileB[k][lx];
+    }
+
+    barrier();
+  }
+
+  if (in_bounds) {
+    c[c_batch_offset + row * params.N + col] = acc;
+  }
+}

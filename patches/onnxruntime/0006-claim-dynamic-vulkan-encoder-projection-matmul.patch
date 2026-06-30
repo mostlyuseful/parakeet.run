@@ -1,0 +1,118 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+index 5063976..fa6979d 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -144,13 +144,23 @@ std::vector<std::unique_ptr<ComputeCapability>> VulkanExecutionProvider::GetCapa
+   for (const auto& node : graph.Nodes()) {
+     // Capability reporting must mirror the narrow registered kernel rather than
+     // the full ONNX MatMul surface. Avoid CPU fallback capability here: this EP
+-    // only claims concrete fp32 shapes that the Vulkan kernel handles.
++    // only claims concrete/static toy shapes or dynamic encoder projection
++    // shapes that the Vulkan kernel validates again at runtime.
+     if (!IsFloatTensorInput(node, 0) || !IsFloatTensorInput(node, 1)) {
+       continue;
+     }
+
+     if (!vulkan::IsSupportedStaticFp32MatMulNode(node)) {
+-      continue;
++      if (!vulkan::IsSupportedFp32ProjectionMatMulNode(node)) {
++        continue;
++      }
++
++      // Keep the dynamic-shape gate restricted to encoder projections with a
++      // constant RHS. Dynamic attention MatMuls and other runtime-supplied RHS
++      // tensors remain on CPU until broader batched/broadcasted support exists.
++      if (!graph.IsConstantInitializer(node.InputDefs()[1]->Name(), true)) {
++        continue;
++      }
+     }
+
+     std::unique_ptr<IndexedSubGraph> sub_graph = std::make_unique<IndexedSubGraph>();
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_support.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul_support.cc
+index 32b789a..5704f4d 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_support.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_support.cc
+@@ -36,9 +36,19 @@ std::optional<std::vector<int64_t>> ConcretePositiveDims(const ONNX_NAMESPACE::T
+   return dims;
+ }
+
++bool IsSupportedProjectionRhsDims(const std::vector<int64_t>& b_dims) {
++  if (b_dims.size() != 2) {
++    return false;
++  }
++
++  return (b_dims[0] == 1024 && b_dims[1] == 1024) ||
++         (b_dims[0] == 1024 && b_dims[1] == 4096) ||
++         (b_dims[0] == 4096 && b_dims[1] == 1024);
++}
++
+ std::optional<VulkanMatMulShape> TryCreateSupportedMatMulDims(const std::vector<int64_t>& a_dims,
+                                                               const std::vector<int64_t>& b_dims) {
+-  if (b_dims.size() != 2) {
++  if (!IsSupportedProjectionRhsDims(b_dims)) {
+     return std::nullopt;
+   }
+
+@@ -70,6 +80,26 @@ std::optional<VulkanMatMulShape> TryCreateSupportedMatMulDims(const std::vector<
+   return std::nullopt;
+ }
+
++bool IsCompatibleDynamicLeftShape(const ONNX_NAMESPACE::TensorShapeProto* a_shape,
++                                  const std::vector<int64_t>& b_dims) {
++  if (!IsSupportedProjectionRhsDims(b_dims)) {
++    return false;
++  }
++
++  // Missing shape means the exported graph did not preserve intermediate
++  // value_info. Runtime Compute still validates concrete tensor shapes.
++  if (a_shape == nullptr || a_shape->dim_size() == 0) {
++    return true;
++  }
++
++  if (a_shape->dim_size() != 2 && a_shape->dim_size() != 3) {
++    return false;
++  }
++
++  const auto& k_dim = a_shape->dim(a_shape->dim_size() - 1);
++  return !k_dim.has_dim_value() || k_dim.dim_value() == b_dims[0];
++}
++
+ }  // namespace
+
+ std::optional<VulkanMatMulShape> TryCreateSupportedMatMulShape(const TensorShape& a_shape,
+@@ -95,5 +125,18 @@ bool IsSupportedStaticFp32MatMulNode(const Node& node) {
+   return TryCreateSupportedMatMulDims(*a_dims, *b_dims).has_value();
+ }
+
++bool IsSupportedFp32ProjectionMatMulNode(const Node& node) {
++  if (node.OpType() != "MatMul" || node.Domain() != kOnnxDomain || node.InputDefs().size() < 2) {
++    return false;
++  }
++
++  auto b_dims = ConcretePositiveDims(node.InputDefs()[1]->Shape());
++  if (!b_dims) {
++    return false;
++  }
++
++  return IsCompatibleDynamicLeftShape(node.InputDefs()[0]->Shape(), *b_dims);
++}
++
+ }  // namespace vulkan
+ }  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul_support.h b/onnxruntime/core/providers/vulkan/vulkan_matmul_support.h
+index f330721..54de9fa 100644
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul_support.h
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul_support.h
+@@ -34,5 +34,12 @@ std::optional<VulkanMatMulShape> TryCreateSupportedMatMulShape(const TensorShape
+
+ bool IsSupportedStaticFp32MatMulNode(const Node& node);
+
++// Capability gate for real Parakeet encoder projection MatMuls. The exported
++// encoder often omits concrete intermediate left-hand shapes, so this accepts a
++// dynamic/symbolic left input when the right-hand input has a concrete fp32
++// projection shape supported by the runtime: [1024,1024], [1024,4096], or
++// [4096,1024].
++bool IsSupportedFp32ProjectionMatMulNode(const Node& node);
++
+ }  // namespace vulkan
+ }  // namespace onnxruntime

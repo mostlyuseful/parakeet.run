@@ -1,0 +1,98 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_kernel_registry.h b/onnxruntime/core/providers/vulkan/vulkan_kernel_registry.h
+new file mode 100644
+index 0000000000..92f847210a
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_kernel_registry.h
+@@ -0,0 +1,16 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++#include <memory>
++
++namespace onnxruntime {
++class KernelRegistry;
++
++namespace vulkan {
++
++std::shared_ptr<KernelRegistry> GetVulkanKernelRegistry();
++
++}  // namespace vulkan
++}  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+new file mode 100644
+index 0000000000..f136478346
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -0,0 +1,70 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#include "core/providers/vulkan/vulkan_kernel_registry.h"
++
++#include <memory>
++
++#include "core/framework/kernel_registry.h"
++#include "core/framework/op_kernel.h"
++#include "core/framework/tensor.h"
++#include "core/graph/constants.h"
++#include "core/providers/vulkan/vulkan_matmul_runtime.h"
++#include "core/providers/vulkan/vulkan_matmul_support.h"
++
++namespace onnxruntime {
++
++class VulkanMatMul final : public OpKernel {
++ public:
++  explicit VulkanMatMul(const OpKernelInfo& info) : OpKernel(info) {}
++
++  Status Compute(OpKernelContext* ctx) const override {
++    const auto* a = ctx->Input<Tensor>(0);
++    const auto* b = ctx->Input<Tensor>(1);
++    ORT_RETURN_IF_NOT(a != nullptr && b != nullptr, "Vulkan MatMul requires two input tensors");
++
++    auto shape = vulkan::TryCreateSupportedMatMulShape(a->Shape(), b->Shape());
++    ORT_RETURN_IF_NOT(shape.has_value(),
++                      "Vulkan MatMul only supports concrete fp32 A[M,K] x B[K,N] and A[B,M,K] x B[K,N] shapes");
++
++    Tensor* y = ctx->Output(0, TensorShape(shape->output_dims));
++    if (y->Shape().Size() == 0) {
++      return Status::OK();
++    }
++
++    std::unique_ptr<vulkan::VulkanMatMulRuntime> runtime;
++    ORT_RETURN_IF_ERROR(vulkan::VulkanMatMulRuntime::Create(runtime));
++    return runtime->Compute(a->Data<float>(), b->Data<float>(), y->MutableData<float>(), *shape);
++  }
++};
++
++ONNX_OPERATOR_KERNEL_EX(
++    MatMul,
++    kOnnxDomain,
++    13,
++    kVulkanExecutionProvider,
++    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
++    VulkanMatMul);
++
++namespace vulkan {
++
++std::shared_ptr<KernelRegistry> GetVulkanKernelRegistry() {
++  auto kernel_registry = std::make_shared<KernelRegistry>();
++
++  static const BuildKernelCreateInfoFn function_table[] = {
++      BuildKernelCreateInfo<void>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_KERNEL_CLASS_NAME(kVulkanExecutionProvider, kOnnxDomain, 13, MatMul)>,
++  };
++
++  for (auto& function_table_entry : function_table) {
++    KernelCreateInfo info = function_table_entry();
++    if (info.kernel_def != nullptr) {
++      ORT_THROW_IF_ERROR(kernel_registry->Register(std::move(info)));
++    }
++  }
++
++  return kernel_registry;
++}
++
++}  // namespace vulkan
++}  // namespace onnxruntime

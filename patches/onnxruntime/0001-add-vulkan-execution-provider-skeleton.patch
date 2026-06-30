@@ -1,0 +1,442 @@
+diff --git a/cmake/CMakeLists.txt b/cmake/CMakeLists.txt
+index 83d1751e55..960df0c861 100644
+--- a/cmake/CMakeLists.txt
++++ b/cmake/CMakeLists.txt
+@@ -249,6 +249,7 @@ option(onnxruntime_ENABLE_ATEN "Enable ATen fallback" OFF)
+ # dlpack support
+ cmake_dependent_option(onnxruntime_ENABLE_DLPACK "Enable dlpack" ON "onnxruntime_ENABLE_TRAINING OR onnxruntime_ENABLE_ATEN OR onnxruntime_ENABLE_PYTHON" OFF)
+ option(onnxruntime_USE_AZURE "Build with azure inferencing support" OFF)
++option(onnxruntime_USE_VULKAN "Build with experimental Vulkan execution provider skeleton" OFF)
+ option(onnxruntime_USE_LOCK_FREE_QUEUE "Build with lock-free task queue for threadpool." OFF)
+ option(onnxruntime_FORCE_GENERIC_ALGORITHMS "Disable optimized arch-specific algorithms. Use only for testing and debugging generic algorithms." OFF)
+
+@@ -1018,6 +1019,10 @@ if (onnxruntime_USE_AZURE)
+     list(APPEND ORT_PROVIDER_FLAGS  -DUSE_AZURE=1)
+     list(APPEND ONNXRUNTIME_PROVIDER_NAMES azure)
+ endif()
++if (onnxruntime_USE_VULKAN)
++    list(APPEND ORT_PROVIDER_FLAGS  -DUSE_VULKAN=1)
++    list(APPEND ONNXRUNTIME_PROVIDER_NAMES vulkan)
++endif()
+ if (onnxruntime_USE_LOCK_FREE_QUEUE)
+     add_compile_definitions(USE_LOCK_FREE_QUEUE)
+ endif()
+diff --git a/cmake/onnxruntime.cmake b/cmake/onnxruntime.cmake
+index dfad20bd22..b396804d92 100644
+--- a/cmake/onnxruntime.cmake
++++ b/cmake/onnxruntime.cmake
+@@ -227,6 +227,7 @@ set(onnxruntime_INTERNAL_PROVIDER_LIBRARIES
+   ${PROVIDERS_XNNPACK}
+   ${PROVIDERS_WEBNN}
+   ${PROVIDERS_AZURE}
++  ${PROVIDERS_VULKAN}
+   ${PROVIDERS_INTERNAL_TESTING}
+ )
+
+diff --git a/cmake/onnxruntime_providers.cmake b/cmake/onnxruntime_providers.cmake
+index 8190ea7883..f405b966da 100644
+--- a/cmake/onnxruntime_providers.cmake
++++ b/cmake/onnxruntime_providers.cmake
+@@ -107,6 +107,9 @@ endif()
+ if (onnxruntime_USE_AZURE)
+   set(PROVIDERS_AZURE onnxruntime_providers_azure)
+ endif()
++if (onnxruntime_USE_VULKAN)
++  set(PROVIDERS_VULKAN onnxruntime_providers_vulkan)
++endif()
+
+
+ if(onnxruntime_USE_SNPE)
+@@ -193,3 +196,6 @@ endif()
+ if (onnxruntime_USE_AZURE)
+   include(onnxruntime_providers_azure.cmake)
+ endif()
++if (onnxruntime_USE_VULKAN)
++  include(onnxruntime_providers_vulkan.cmake)
++endif()
+diff --git a/cmake/onnxruntime_providers_vulkan.cmake b/cmake/onnxruntime_providers_vulkan.cmake
+new file mode 100644
+index 0000000000..51f9b5fc8f
+--- /dev/null
++++ b/cmake/onnxruntime_providers_vulkan.cmake
+@@ -0,0 +1,17 @@
++# Copyright (c) Microsoft Corporation. All rights reserved.
++# Licensed under the MIT License.
++
++if (onnxruntime_USE_VULKAN)
++  file(GLOB_RECURSE onnxruntime_providers_vulkan_src CONFIGURE_DEPENDS
++    "${ONNXRUNTIME_ROOT}/core/providers/vulkan/*.h"
++    "${ONNXRUNTIME_ROOT}/core/providers/vulkan/*.cc"
++  )
++  source_group(TREE ${ONNXRUNTIME_ROOT}/core FILES ${onnxruntime_providers_vulkan_src})
++  onnxruntime_add_static_library(onnxruntime_providers_vulkan ${onnxruntime_providers_vulkan_src})
++  add_dependencies(onnxruntime_providers_vulkan ${onnxruntime_EXTERNAL_DEPENDENCIES})
++  onnxruntime_add_include_to_target(onnxruntime_providers_vulkan onnxruntime_common onnxruntime_framework onnx onnx_proto ${PROTOBUF_LIB} flatbuffers::flatbuffers Boost::mp11)
++  target_link_libraries(onnxruntime_providers_vulkan PRIVATE onnx onnxruntime_common onnxruntime_framework ${CMAKE_DL_LIBS})
++  target_compile_definitions(onnxruntime_providers_vulkan PRIVATE USE_VULKAN=1)
++  set_target_properties(onnxruntime_providers_vulkan PROPERTIES FOLDER "ONNXRuntime")
++  set_target_properties(onnxruntime_providers_vulkan PROPERTIES LINKER_LANGUAGE CXX)
++endif()
+diff --git a/cmake/onnxruntime_python.cmake b/cmake/onnxruntime_python.cmake
+index 39985b23da..67cde3815d 100644
+--- a/cmake/onnxruntime_python.cmake
++++ b/cmake/onnxruntime_python.cmake
+@@ -195,6 +195,7 @@ set(onnxruntime_pybind11_state_static_providers
+     ${PROVIDERS_ACL}
+     ${PROVIDERS_XNNPACK}
+     ${PROVIDERS_AZURE}
++    ${PROVIDERS_VULKAN}
+ )
+
+ if(onnxruntime_BUILD_QNN_EP_STATIC_LIB)
+diff --git a/include/onnxruntime/core/graph/constants.h b/include/onnxruntime/core/graph/constants.h
+index e925692640..352b7731ae 100644
+--- a/include/onnxruntime/core/graph/constants.h
++++ b/include/onnxruntime/core/graph/constants.h
+@@ -51,6 +51,7 @@ constexpr const char* kTvmExecutionProvider = "TvmExecutionProvider";
+ constexpr const char* kXnnpackExecutionProvider = "XnnpackExecutionProvider";
+ constexpr const char* kWebNNExecutionProvider = "WebNNExecutionProvider";
+ constexpr const char* kWebGpuExecutionProvider = "WebGpuExecutionProvider";
++constexpr const char* kVulkanExecutionProvider = "VulkanExecutionProvider";
+ constexpr const char* kCannExecutionProvider = "CANNExecutionProvider";
+ constexpr const char* kAzureExecutionProvider = "AzureExecutionProvider";
+ constexpr const char* kVSINPUExecutionProvider = "VSINPUExecutionProvider";
+diff --git a/include/onnxruntime/core/providers/vulkan/vulkan_provider_factory.h b/include/onnxruntime/core/providers/vulkan/vulkan_provider_factory.h
+new file mode 100644
+index 0000000000..cdb586b997
+--- /dev/null
++++ b/include/onnxruntime/core/providers/vulkan/vulkan_provider_factory.h
+@@ -0,0 +1,10 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++// This intentionally exposes no C API symbols yet. ONNX Runtime's generated
++// symbol lookup source includes core/providers/<provider>/<provider>_provider_factory.h
++// for every configured provider, even for a provider skeleton with an empty
++// symbols.txt. Keep this shim until the Vulkan EP grows public C API entry
++// points.
+diff --git a/onnxruntime/core/providers/get_execution_providers.cc b/onnxruntime/core/providers/get_execution_providers.cc
+index 59bfd17a84..4e819f3af4 100644
+--- a/onnxruntime/core/providers/get_execution_providers.cc
++++ b/onnxruntime/core/providers/get_execution_providers.cc
+@@ -178,6 +178,14 @@ constexpr ProviderInfo kProvidersInPriorityOrder[] =
+             true,
+ #else
+             false,
++#endif
++        },
++        {
++            kVulkanExecutionProvider,
++#ifdef USE_VULKAN
++            true,
++#else
++            false,
+ #endif
+         },
+         {kCpuExecutionProvider, true},  // kCpuExecutionProvider is always last
+diff --git a/onnxruntime/core/providers/provider_factory_creators.h b/onnxruntime/core/providers/provider_factory_creators.h
+index 987385ace2..224ba12359 100644
+--- a/onnxruntime/core/providers/provider_factory_creators.h
++++ b/onnxruntime/core/providers/provider_factory_creators.h
+@@ -97,3 +97,7 @@
+ #if defined(USE_AZURE)
+ #include "core/providers/azure/azure_provider_factory_creator.h"
+ #endif
++
++#if defined(USE_VULKAN)
++#include "core/providers/vulkan/vulkan_provider_factory_creator.h"
++#endif
+diff --git a/onnxruntime/core/providers/shared_library/provider_api.h b/onnxruntime/core/providers/shared_library/provider_api.h
+index 39cba15ca3..4621761702 100644
+--- a/onnxruntime/core/providers/shared_library/provider_api.h
++++ b/onnxruntime/core/providers/shared_library/provider_api.h
+@@ -318,6 +318,7 @@ constexpr const char* kMIGraphXExecutionProvider = "MIGraphXExecutionProvider";
+ constexpr const char* kQnnExecutionProvider = "QNNExecutionProvider";
+ constexpr const char* kCpuExecutionProvider = "CPUExecutionProvider";
+ constexpr const char* kAzureExecutionProvider = "AzureExecutionProvider";
++constexpr const char* kVulkanExecutionProvider = "VulkanExecutionProvider";
+
+ template <typename T>
+ using IAllocatorUniquePtr = std::unique_ptr<T, std::function<void(T*)> >;
+diff --git a/onnxruntime/core/providers/vulkan/symbols.txt b/onnxruntime/core/providers/vulkan/symbols.txt
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+new file mode 100644
+index 0000000000..36d4afc265
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.cc
+@@ -0,0 +1,118 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#include "core/providers/vulkan/vulkan_execution_provider.h"
++
++#include <sstream>
++#include <vector>
++
++#include <gsl/gsl>
++
++#if defined(__linux__)
++#include <dlfcn.h>
++#include <vulkan/vulkan_core.h>
++#endif
++
++#include "core/common/common.h"
++#include "core/graph/constants.h"
++
++namespace onnxruntime {
++namespace {
++
++#if defined(__linux__)
++using VkGetInstanceProcAddrFn = PFN_vkGetInstanceProcAddr;
++
++void ProbeVulkanRuntime() {
++  void* vulkan_library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
++  ORT_ENFORCE(vulkan_library != nullptr, "VulkanExecutionProvider failed to load libvulkan.so.1: ", dlerror());
++
++  auto close_library = gsl::finally([&]() { dlclose(vulkan_library); });
++  auto get_instance_proc_addr = reinterpret_cast<VkGetInstanceProcAddrFn>(dlsym(vulkan_library, "vkGetInstanceProcAddr"));
++  ORT_ENFORCE(get_instance_proc_addr != nullptr, "VulkanExecutionProvider failed to resolve vkGetInstanceProcAddr");
++
++  auto vk_create_instance = reinterpret_cast<PFN_vkCreateInstance>(get_instance_proc_addr(nullptr, "vkCreateInstance"));
++  auto vk_enumerate_instance_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
++      get_instance_proc_addr(nullptr, "vkEnumerateInstanceVersion"));
++  ORT_ENFORCE(vk_create_instance != nullptr, "VulkanExecutionProvider failed to resolve vkCreateInstance");
++
++  uint32_t api_version = VK_API_VERSION_1_0;
++  if (vk_enumerate_instance_version != nullptr) {
++    ORT_ENFORCE(vk_enumerate_instance_version(&api_version) == VK_SUCCESS,
++                "VulkanExecutionProvider failed to enumerate Vulkan instance version");
++  }
++
++  VkApplicationInfo app_info{};
++  app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
++  app_info.pApplicationName = "onnxruntime-vulkan-provider-skeleton";
++  app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
++  app_info.pEngineName = "onnxruntime";
++  app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
++  app_info.apiVersion = api_version;
++
++  VkInstanceCreateInfo create_info{};
++  create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
++  create_info.pApplicationInfo = &app_info;
++
++  VkInstance instance = VK_NULL_HANDLE;
++  VkResult create_result = vk_create_instance(&create_info, nullptr, &instance);
++  ORT_ENFORCE(create_result == VK_SUCCESS, "VulkanExecutionProvider failed to create Vulkan instance: VkResult=", create_result);
++
++  auto destroy_instance = gsl::finally([&]() {
++    auto vk_destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
++        get_instance_proc_addr(instance, "vkDestroyInstance"));
++    if (vk_destroy_instance != nullptr) {
++      vk_destroy_instance(instance, nullptr);
++    }
++  });
++
++  auto vk_enumerate_physical_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
++      get_instance_proc_addr(instance, "vkEnumeratePhysicalDevices"));
++  auto vk_get_physical_device_queue_family_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
++      get_instance_proc_addr(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
++  ORT_ENFORCE(vk_enumerate_physical_devices != nullptr,
++              "VulkanExecutionProvider failed to resolve vkEnumeratePhysicalDevices");
++  ORT_ENFORCE(vk_get_physical_device_queue_family_properties != nullptr,
++              "VulkanExecutionProvider failed to resolve vkGetPhysicalDeviceQueueFamilyProperties");
++
++  uint32_t physical_device_count = 0;
++  ORT_ENFORCE(vk_enumerate_physical_devices(instance, &physical_device_count, nullptr) == VK_SUCCESS,
++              "VulkanExecutionProvider failed to enumerate Vulkan physical devices");
++  ORT_ENFORCE(physical_device_count > 0, "VulkanExecutionProvider found no Vulkan physical devices");
++
++  std::vector<VkPhysicalDevice> physical_devices(physical_device_count);
++  ORT_ENFORCE(vk_enumerate_physical_devices(instance, &physical_device_count, physical_devices.data()) == VK_SUCCESS,
++              "VulkanExecutionProvider failed to read Vulkan physical device handles");
++
++  bool found_compute_queue = false;
++  for (VkPhysicalDevice physical_device : physical_devices) {
++    uint32_t queue_family_count = 0;
++    vk_get_physical_device_queue_family_properties(physical_device, &queue_family_count, nullptr);
++    std::vector<VkQueueFamilyProperties> queue_families(queue_family_count);
++    vk_get_physical_device_queue_family_properties(physical_device, &queue_family_count, queue_families.data());
++    for (const VkQueueFamilyProperties& queue_family : queue_families) {
++      if ((queue_family.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
++        found_compute_queue = true;
++        break;
++      }
++    }
++    if (found_compute_queue) {
++      break;
++    }
++  }
++
++  ORT_ENFORCE(found_compute_queue, "VulkanExecutionProvider found no Vulkan device with a compute queue");
++}
++#else
++void ProbeVulkanRuntime() {
++  ORT_THROW("VulkanExecutionProvider skeleton currently supports Linux Vulkan runtime probing only");
++}
++#endif
++
++}  // namespace
++
++VulkanExecutionProvider::VulkanExecutionProvider(const std::unordered_map<std::string, std::string>& config)
++    : IExecutionProvider{onnxruntime::kVulkanExecutionProvider}, config_(config) {
++  ProbeVulkanRuntime();
++}
++
++}  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_execution_provider.h b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.h
+new file mode 100644
+index 0000000000..e5c9807a97
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_execution_provider.h
+@@ -0,0 +1,24 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++#include <string>
++#include <unordered_map>
++
++#include "core/framework/execution_provider.h"
++
++namespace onnxruntime {
++
++class VulkanExecutionProvider : public IExecutionProvider {
++ public:
++  explicit VulkanExecutionProvider(const std::unordered_map<std::string, std::string>& config);
++  ~VulkanExecutionProvider() override = default;
++
++  const std::unordered_map<std::string, std::string>& GetConfig() const { return config_; }
++
++ private:
++  std::unordered_map<std::string, std::string> config_;
++};
++
++}  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_provider_factory_creator.cc b/onnxruntime/core/providers/vulkan/vulkan_provider_factory_creator.cc
+new file mode 100644
+index 0000000000..da1771c413
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_provider_factory_creator.cc
+@@ -0,0 +1,28 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#include "core/providers/vulkan/vulkan_provider_factory_creator.h"
++
++#include <string>
++#include <unordered_map>
++
++#include "core/providers/vulkan/vulkan_execution_provider.h"
++
++namespace onnxruntime {
++
++struct VulkanProviderFactory : public IExecutionProviderFactory {
++  explicit VulkanProviderFactory(const std::unordered_map<std::string, std::string>& config) : config_(config) {}
++
++  std::unique_ptr<IExecutionProvider> CreateProvider() override {
++    return std::make_unique<VulkanExecutionProvider>(config_);
++  }
++
++  std::unordered_map<std::string, std::string> config_;
++};
++
++std::shared_ptr<IExecutionProviderFactory> VulkanProviderFactoryCreator::Create(
++    const std::unordered_map<std::string, std::string>& config) {
++  return std::make_shared<VulkanProviderFactory>(config);
++}
++
++}  // namespace onnxruntime
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_provider_factory_creator.h b/onnxruntime/core/providers/vulkan/vulkan_provider_factory_creator.h
+new file mode 100644
+index 0000000000..d44670623c
+--- /dev/null
++++ b/onnxruntime/core/providers/vulkan/vulkan_provider_factory_creator.h
+@@ -0,0 +1,18 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++#include <memory>
++#include <string>
++#include <unordered_map>
++
++#include "core/providers/providers.h"
++
++namespace onnxruntime {
++
++struct VulkanProviderFactoryCreator {
++  static std::shared_ptr<IExecutionProviderFactory> Create(const std::unordered_map<std::string, std::string>& config);
++};
++
++}  // namespace onnxruntime
+diff --git a/onnxruntime/core/session/provider_registration.cc b/onnxruntime/core/session/provider_registration.cc
+index fa3b6bb840..26065a1eb6 100644
+--- a/onnxruntime/core/session/provider_registration.cc
++++ b/onnxruntime/core/session/provider_registration.cc
+@@ -101,7 +101,8 @@ ORT_API_STATUS_IMPL(OrtApis::SessionOptionsAppendExecutionProvider,
+     VitisAI,
+     CoreML,
+     NvTensorRtRtx,  // TensorRt EP for RTX GPUs.
+-    MIGraphX
++    MIGraphX,
++    Vulkan
+   };
+
+   struct EpToAppend {
+@@ -110,7 +111,7 @@ ORT_API_STATUS_IMPL(OrtApis::SessionOptionsAppendExecutionProvider,
+     const char* canonical_name = nullptr;
+   };
+
+-  static std::array<EpToAppend, 13> supported_eps = {
++  static std::array<EpToAppend, 14> supported_eps = {
+       EpToAppend{EpID::DML, "DML", kDmlExecutionProvider},
+       EpToAppend{EpID::QNN, "QNN", kQnnExecutionProvider},
+       EpToAppend{EpID::OpenVINO, "OpenVINO", kOpenVINOExecutionProvider},
+@@ -123,7 +124,8 @@ ORT_API_STATUS_IMPL(OrtApis::SessionOptionsAppendExecutionProvider,
+       EpToAppend{EpID::VitisAI, "VitisAI", kVitisAIExecutionProvider},
+       EpToAppend{EpID::CoreML, "CoreML", kCoreMLExecutionProvider},
+       EpToAppend{EpID::NvTensorRtRtx, "NvTensorRtRtx", kNvTensorRTRTXExecutionProvider},
+-      EpToAppend{EpID::MIGraphX, "MIGraphX", kMIGraphXExecutionProvider}};
++      EpToAppend{EpID::MIGraphX, "MIGraphX", kMIGraphXExecutionProvider},
++      EpToAppend{EpID::Vulkan, "Vulkan", kVulkanExecutionProvider}};
+
+   ProviderOptions provider_options;
+   OrtStatus* status = ParseProviderOptions(provider_options_keys,
+@@ -306,6 +308,14 @@ ORT_API_STATUS_IMPL(OrtApis::SessionOptionsAppendExecutionProvider,
+       options->provider_factories.push_back(CoreMLProviderFactoryCreator::Create(provider_options));
+ #else
+       status = create_not_supported_status();
++#endif
++      break;
++    }
++    case EpID::Vulkan: {
++#if defined(USE_VULKAN)
++      options->provider_factories.push_back(VulkanProviderFactoryCreator::Create(provider_options));
++#else
++      status = create_not_supported_status();
+ #endif
+       break;
+     }
+diff --git a/onnxruntime/python/onnxruntime_pybind_state.cc b/onnxruntime/python/onnxruntime_pybind_state.cc
+index 946059558e..db4ae38925 100644
+--- a/onnxruntime/python/onnxruntime_pybind_state.cc
++++ b/onnxruntime/python/onnxruntime_pybind_state.cc
+@@ -1289,6 +1289,12 @@ static std::shared_ptr<IExecutionProviderFactory> CreateExecutionProviderFactory
+   } else if (type == kAzureExecutionProvider) {
+ #ifdef USE_AZURE
+     return onnxruntime::AzureProviderFactoryCreator::Create({});
++#endif
++  } else if (type == kVulkanExecutionProvider) {
++#ifdef USE_VULKAN
++    auto cit = provider_options_map.find(type);
++    return onnxruntime::VulkanProviderFactoryCreator::Create(
++        cit == provider_options_map.end() ? ProviderOptions{} : cit->second);
+ #endif
+   } else if (type == kQnnExecutionProvider) {
+ #if defined(USE_QNN) || defined(USE_QNN_PROVIDER_INTERFACE)

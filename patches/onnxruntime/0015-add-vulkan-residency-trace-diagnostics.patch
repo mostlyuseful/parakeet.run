@@ -1,0 +1,108 @@
+diff --git a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+--- a/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
++++ b/onnxruntime/core/providers/vulkan/vulkan_matmul.cc
+@@ -3,7 +3,10 @@
+ 
+ #include "core/providers/vulkan/vulkan_kernel_registry.h"
+ 
++#include <cstdint>
++#include <cstdlib>
+ #include <cstring>
++#include <fstream>
+ #include <limits>
+ #include <memory>
+ #include <mutex>
+@@ -23,6 +26,51 @@
+ 
+ bool FitsUint32(int64_t value) {
+   return value >= 0 && static_cast<uint64_t>(value) <= std::numeric_limits<uint32_t>::max();
++}
++
++const char* VulkanResidencyTracePath() {
++  const char* path = std::getenv("PARAKEET_VULKAN_RESIDENCY_TRACE");
++  if (path == nullptr || path[0] == '\0') {
++    return nullptr;
++  }
++  return path;
++}
++
++std::mutex& VulkanResidencyTraceMutex() {
++  static std::mutex mutex;
++  return mutex;
++}
++
++void AppendVulkanResidencyTrace(const char* op,
++                                const float* input0,
++                                const float* input1,
++                                const float* output,
++                                int64_t input0_elements,
++                                int64_t input1_elements,
++                                int64_t output_elements,
++                                bool host_glue,
++                                bool host_copy) {
++  const char* path = VulkanResidencyTracePath();
++  if (path == nullptr) {
++    return;
++  }
++
++  std::lock_guard<std::mutex> lock(VulkanResidencyTraceMutex());
++  std::ofstream out(path, std::ios::app);
++  if (!out) {
++    return;
++  }
++  out << "{\"op\":\"" << op << "\""
++      << ",\"provider\":\"VulkanExecutionProvider\""
++      << ",\"input0\":" << reinterpret_cast<uintptr_t>(input0)
++      << ",\"input1\":" << reinterpret_cast<uintptr_t>(input1)
++      << ",\"output\":" << reinterpret_cast<uintptr_t>(output)
++      << ",\"input0_elements\":" << input0_elements
++      << ",\"input1_elements\":" << input1_elements
++      << ",\"output_elements\":" << output_elements
++      << ",\"host_glue\":" << (host_glue ? "true" : "false")
++      << ",\"host_copy\":" << (host_copy ? "true" : "false")
++      << "}\n";
+ }
+ 
+ std::optional<TensorShape> TryCreateElementwiseOutputShape(const TensorShape& a_shape,
+@@ -171,7 +219,11 @@
+     if (!runtime_) {
+       ORT_RETURN_IF_ERROR(vulkan::VulkanMatMulRuntime::Create(runtime_));
+     }
+-    return runtime_->Compute(a->Data<float>(), b->Data<float>(), y->MutableData<float>(), *shape);
++    float* y_data = y->MutableData<float>();
++    ORT_RETURN_IF_ERROR(runtime_->Compute(a->Data<float>(), b->Data<float>(), y_data, *shape));
++    AppendVulkanResidencyTrace("MatMul", a->Data<float>(), b->Data<float>(), y_data,
++                               a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), false, false);
++    return Status::OK();
+   }
+ 
+  private:
+@@ -203,7 +255,12 @@
+     // already receive ORT CPU tensors from the producer MatMul download. Running
+     // these small glue ops on the host avoids an otherwise redundant upload,
+     // queue submit/wait, and download for each elementwise node.
+-    return ComputeHostElementwise(a->Data<float>(), b->Data<float>(), y->MutableData<float>(), *shape, op_);
++    float* y_data = y->MutableData<float>();
++    ORT_RETURN_IF_ERROR(ComputeHostElementwise(a->Data<float>(), b->Data<float>(), y_data, *shape, op_));
++    AppendVulkanResidencyTrace(op_ == vulkan::VulkanElementwiseOp::Add ? "Add" : "Mul",
++                               a->Data<float>(), b->Data<float>(), y_data,
++                               a->Shape().Size(), b->Shape().Size(), y->Shape().Size(), true, false);
++    return Status::OK();
+   }
+ 
+  private:
+@@ -235,9 +292,12 @@
+     const std::vector<int64_t> output_dims = ReadReshapeShape(*shape_tensor, input->Shape(), allow_zero_);
+     Tensor* output = ctx->Output(0, TensorShape(output_dims));
+     const size_t bytes = static_cast<size_t>(input->Shape().Size()) * sizeof(float);
++    float* output_data = output->MutableData<float>();
+     if (bytes > 0) {
+-      std::memcpy(output->MutableData<float>(), input->Data<float>(), bytes);
+-    }
++      std::memcpy(output_data, input->Data<float>(), bytes);
++    }
++    AppendVulkanResidencyTrace("Reshape", input->Data<float>(), nullptr, output_data,
++                               input->Shape().Size(), 0, output->Shape().Size(), false, true);
+     return Status::OK();
+   }
+ 
